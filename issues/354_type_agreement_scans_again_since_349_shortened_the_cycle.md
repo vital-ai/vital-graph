@@ -1,6 +1,6 @@
 # 354 — Type agreement scans again on production, likely because `349` shortened the cycle that `344`'s quiet test counts in
 
-## Status: OPEN 2026-11-26. Cause CONFIRMED for the main KG space from production's own log lines (read-only CloudWatch, before vs after `349`). FIXED 2026-11-26: quiet is measured in time. Unit-tested (3 of the new tests fail on the unfixed code; unit suite 6,477, 0 failed). VERIFIED on the vg test stack (`vgtest_core`, scratch EC2, with a control against the old gate). DEPLOYED 2026-11-27 in `v0.0.107-prod` (task definition rev 101): on production the main KG space has not been scanned in 9.4 h, and every scan that did run ended ABSORBABLE.
+## Status: OPEN 2026-11-26. Cause CONFIRMED for the main KG space from production's own log lines (read-only CloudWatch, before vs after `349`). FIXED 2026-11-26: quiet is measured in time. Unit-tested (3 of the new tests fail on the unfixed code; unit suite 6,477, 0 failed). VERIFIED on the vg test stack (`vgtest_core`, scratch EC2, with a control against the old gate). DEPLOYED 2026-11-28 03:20 UTC (22:20 EST on the 27th) in `v0.0.107-prod` (task definition rev 101). On production over 66.9 h: the main KG space was never scanned, 2 of 107 scans were born stale, and the scan rate is ~125 s/h, down from ~216.
 
 ## Found
 
@@ -197,9 +197,9 @@ tables' own churn, and a quad-only write does not move it.
 - **The control** rebinds the old module's functions in the running process (the old
   source from `HEAD` before this change), and runs the same script.
 
-## On production after the deploy (2026-11-27, read-only, deploy session)
+## On production after the deploy: first 9.4 h (read 2026-11-28, read-only, deploy session)
 
-`v0.0.107-prod`, task definition rev 101, rolled out 03:23 UTC; 2/2 tasks, serving clean.
+`v0.0.107-prod`, task definition rev 101, rolled out 2026-11-28 ~03:20 UTC (tasks started 03:20-03:21 UTC); 2/2 tasks, serving clean.
 Every `type agreement:` outcome line over the ~9.4 h since, production streams only:
 
 | space (role) | kind | runs | total | per run | outcome |
@@ -242,3 +242,49 @@ the next write. Keeping it across writes that do not change type structure is op
 above (a `type_agrees` flag maintained at write time). A longer `QUIET_S` would only trade
 fewer rescans for a verdict that comes back later. Not opened as an issue: the cost
 (~138 s/h, about 4 % of one core) does not justify it yet.
+
+## On production after the deploy: 66.9 h (read 2026-11-30, read-only)
+
+From the rollout (2026-11-28 03:20 UTC) to 2026-11-30 22:15 UTC, still task definition rev
+101. Both tasks have run since 03:20-03:21 UTC without a restart, so the in-memory quiet
+clocks were never reset. Every `type agreement:` line on the production streams: 109 lines.
+Each BORN STALE line is paired with its "differs" line and counted once, which gives 107
+scans.
+
+| space (role) | kind | runs | per hour | total | per run min / med / max | outcome |
+|---|---|---:|---:|---:|---|---|
+| main KG | edge + frame | **0** | 0 | 0 | - | never scanned |
+| UW | edge | 27 | 0.40 | 7,055 s | 98 / 268 / 293 s | ABSORBABLE x25, **BORN STALE x2** |
+| UW | frame | 28 | 0.42 | 775 s | 15 / 25 / 58 s | ABSORBABLE x28 |
+| business KG | frame | 26 | 0.39 | 350 s | 12 / 14 / 15 s | ABSORBABLE x26 |
+| business KG | edge | 26 | 0.39 | 155 s | 5 / 6 / 7 s | ABSORBABLE x26 |
+| **total** | | **107** | | **8,336 s** | | **~125 s/h** |
+
+| per hour | before `349` | after `349` | after `354`, 9.4 h | after `354`, 66.9 h |
+|---|---:|---:|---:|---:|
+| main KG attempts | 0.07 | 0.41 | 0 | **0** |
+| born stale or timed out (all spaces) | 0.13 | 0.41 | 0 | **0.03** |
+| UW edge runs | 0.35 | 0.68 | 0.53 | **0.40** |
+| UW frame runs | 0.38 | 0.68 | 0.53 | **0.42** |
+| business KG runs (edge + frame) | 0.62 | 1.45 | 1.06 | **0.78** |
+| scan time | ~107 s/h | ~216 s/h | ~174 s/h | **~125 s/h** |
+
+- **The main KG result holds:** no scan in 66.9 h.
+- **The 9.4 h window understated the cut on UW and business KG.** Over 67 h their rescans
+  fell by 38-46 % against the after-`349` window, close to the "about half" this issue
+  forecast, and only slightly above the before-`349` rates. The gaps between UW edge
+  scans run 1.0 / 1.7 / 6.2 h (min / median / max); business KG edge 0.8 / 1.6 / 6.4 h.
+- **Born stale is rare, but not gone.** UW edge was born stale twice (2026-11-28 22:29 and
+  2026-11-30 11:21 UTC, scans of 271 s and 261 s). UW went quiet for 30 min, then a write
+  landed during the 4.5-minute scan. Each costs one scan, then the 1 h backoff. That is
+  0.03/h; it was 0.41/h after `349`.
+- **The UW edge scan is 85 % of what is left:** ~105 s/h, at a median 268 s a run. The
+  2026-11-26 after-`349` window measured a 121 s mean, while before `349` it was 216 s,
+  and the rows only grew 3.46 M -> 3.54 M. Its fastest run here was 98 s, so the scan's
+  cost depends on something besides size. The cache state is the obvious candidate, and
+  it was not measured.
+- **Scan time is ~125 s/h,** against ~216 after `349` and ~107 before: back to about the
+  before-`349` level.
+
+**Done for this issue.** What is left, UW edge's ~105 s/h, is the write-time flag
+(option 3). Not opened as an issue at this cost (~3 % of one core).
