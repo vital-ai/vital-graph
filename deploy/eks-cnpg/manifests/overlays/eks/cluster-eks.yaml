@@ -14,7 +14,7 @@ spec:
           reference: REPLACE_ME.dkr.ecr.us-east-1.amazonaws.com/cnpg/pgvector:0.8.7-18-trixie@sha256:REPLACE_ME
       - name: postgis
         image:
-          reference: REPLACE_ME.dkr.ecr.us-east-1.amazonaws.com/cnpg/postgis-extension:3.6.4-18-trixie@sha256:REPLACE_ME
+          reference: REPLACE_ME.dkr.ecr.us-east-1.amazonaws.com/cnpg/postgis-extension:3.7.0-202611061246-18-trixie@sha256:REPLACE_ME
         ld_library_path:
           - system
   # The dedicated database nodes (nodepool.yaml): nothing else is scheduled there.

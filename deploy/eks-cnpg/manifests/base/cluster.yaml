@@ -47,7 +47,11 @@ spec:
           reference: ghcr.io/cloudnative-pg/pgvector:0.8.7-18-trixie
       - name: postgis
         image:
-          reference: ghcr.io/cloudnative-pg/postgis-extension:3.6.4-202610221437-18-trixie
+          # 3.7.0 built 2026-11-06, on purpose: the later 3.7.0 builds (from
+          # 2026-11-16) were compiled against 18.7 and fail to LOAD on 18.4
+          # ("undefined symbol: heap_datum_check"). Matches the test image's
+          # PostGIS (docker/test-pg/Dockerfile, issues/347).
+          reference: ghcr.io/cloudnative-pg/postgis-extension:3.7.0-202611061246-18-trixie
         ld_library_path:
           - system
 
