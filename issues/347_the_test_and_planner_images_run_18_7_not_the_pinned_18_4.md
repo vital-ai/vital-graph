@@ -138,11 +138,34 @@ on 18.4.
   - the pooler, TLS-only, and a switchover with no 25006 errors (6 of 105 attempts
     failed, ~3 s).
 
-  The instance's Docker 29 uses the containerd image store, which `kind load` cannot
-  import a pulled multi-platform image from. It was switched to the classic store, as on
-  the development Mac. That is an environment setting, not a profile change.
-- **The EKS overlay's image references still carry `REPLACE_ME` digests,** as before. Pin
-  the 3.7.0 digest when the images are mirrored to ECR.
+  That run switched the instance's Docker to the classic image store; see below for the
+  fix that made the switch unnecessary.
+
+**Follow-ups, same day (fixed and verified):**
+- **Every pin now survives PGDG moving on, not just the headers.**
+  - The test and planner images' extension installs (pgvector `0.8.7-1.pgdg13+1`, PostGIS
+    `3.7.0+dfsg-1.pgdg13+1`) add PGDG's archive repository too.
+  - In the profile, pgvector moves from the floating `0.8.7-18-trixie`, which CNPG
+    rebuilds, to the dated `0.8.7-202611301201-18-trixie` (the same digest the floating
+    tag had, and the one verified).
+- **`up.sh` works on Docker's containerd image store** (the default from Docker 29 on Linux).
+  - `kind load docker-image` imports with `ctr import --all-platforms`. On that store a
+    pulled image is a multi-platform index whose other platforms were never fetched, so
+    it failed with "content digest ... not found".
+  - `up.sh` now detects the store, saves each image for the nodes' platform only, and
+    loads it with `kind load image-archive`. The classic store keeps the direct path.
+- **The EKS overlay pins the upstream digests:** operand `sha256:2cf8d1c2…`, pgvector
+  `sha256:839782c9…`, PostGIS `sha256:45000efe…` (ghcr.io index digests).
+  - Mirroring the whole index (`crane copy`, `skopeo copy --all`) keeps those digests.
+    That is the tools' documented behaviour; it was not tested here.
+  - What stays per install: the account ids, and the digest of the vg_planner image,
+    which each install builds.
+- **Verified on a fresh scratch instance with Docker 29's default containerd store:**
+  - the test image builds through the archive, and PostGIS 3.7.0 works;
+  - `up.sh` loads every image, and `verify.sh` is ALL PASS (failover and switchover
+    included);
+  - the planner image builds, and the regression suite passes, 3 of 3;
+  - both overlays render (`kubectl kustomize`), and `render_all.sh --check` matches.
 
 **Still open:** nothing makes the image fail when an extension's library cannot load. A
 build-time check would need a running server. The cheapest guard is to run `CREATE

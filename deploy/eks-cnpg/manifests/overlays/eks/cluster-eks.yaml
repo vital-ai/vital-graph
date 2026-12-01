@@ -3,7 +3,12 @@ kind: Cluster
 metadata:
   name: vitalgraph-pg
 spec:
-  imageName: REPLACE_ME.dkr.ecr.us-east-1.amazonaws.com/cnpg/postgresql:18.4-minimal-trixie@sha256:REPLACE_ME
+  # The upstream images are pinned to the ghcr.io index digests verified with this
+  # profile (issues/347, 2026-12-01). Mirror each WHOLE index to ECR (`crane copy`, or
+  # `skopeo copy --all`) so the digest is unchanged; copying one platform gives a new
+  # digest. The vg_planner image is built per install (images/vg-planner), so its
+  # digest, like the account ids, is still set per install.
+  imageName: REPLACE_ME.dkr.ecr.us-east-1.amazonaws.com/cnpg/postgresql:18.4-minimal-trixie@sha256:2cf8d1c297265331b8a81aefe5b7b397ddbb836e15eaa953543f6190e8dabf98
   postgresql:
     extensions:
       - name: vg_planner
@@ -11,10 +16,10 @@ spec:
           reference: REPLACE_ME.dkr.ecr.us-east-1.amazonaws.com/vitalgraph/vg-planner-ext:0.2.0-18.4-trixie@sha256:REPLACE_ME
       - name: pgvector
         image:
-          reference: REPLACE_ME.dkr.ecr.us-east-1.amazonaws.com/cnpg/pgvector:0.8.7-18-trixie@sha256:REPLACE_ME
+          reference: REPLACE_ME.dkr.ecr.us-east-1.amazonaws.com/cnpg/pgvector:0.8.7-202611301201-18-trixie@sha256:839782c9574f3a4a637beefeb8a02ae15e2ca5172e28e22ebeed156b3217f3fa
       - name: postgis
         image:
-          reference: REPLACE_ME.dkr.ecr.us-east-1.amazonaws.com/cnpg/postgis-extension:3.7.0-202611061246-18-trixie@sha256:REPLACE_ME
+          reference: REPLACE_ME.dkr.ecr.us-east-1.amazonaws.com/cnpg/postgis-extension:3.7.0-202611061246-18-trixie@sha256:45000efee4ccba301ca74147c8d213bdf9903eb48e1a8164810c22ce15059eca
         ld_library_path:
           - system
   # The dedicated database nodes (nodepool.yaml): nothing else is scheduled there.

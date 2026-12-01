@@ -8,7 +8,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"; ROOT="$HERE/.."; REPO="$ROOT/../.."
 CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.29.1}"      # operator 1.30.1
 EXT_IMAGE="${EXT_IMAGE:-vg-planner-ext:0.2.0-18.4-trixie}"
 IMAGES="ghcr.io/cloudnative-pg/postgresql:18.4-minimal-trixie
-ghcr.io/cloudnative-pg/pgvector:0.8.7-18-trixie
+ghcr.io/cloudnative-pg/pgvector:0.8.7-202611301201-18-trixie
 ghcr.io/cloudnative-pg/postgis-extension:3.7.0-202611061246-18-trixie"
 
 kind get clusters 2>/dev/null | grep -qx vg-cnpg || kind create cluster --config "$HERE/kind-config.yaml"
@@ -18,7 +18,21 @@ kubectl config use-context kind-vg-cnpg >/dev/null
 docker image inspect "$EXT_IMAGE" >/dev/null 2>&1 || docker build \
   -f "$ROOT/images/vg-planner/Dockerfile" -t "$EXT_IMAGE" "$REPO"
 for img in $IMAGES; do docker image inspect "$img" >/dev/null 2>&1 || docker pull -q "$img"; done
-kind load docker-image --name vg-cnpg "$EXT_IMAGE" $IMAGES
+# `kind load docker-image` imports with `ctr import --all-platforms`. On Docker's
+# containerd image store (the default from Docker 29 on Linux) a pulled image is a
+# multi-platform index whose other platforms were never fetched, so the import fails
+# with "content digest ... not found". There, each image is saved for the nodes'
+# platform only and loaded as an archive. The classic store takes the direct path.
+if docker info --format '{{.DriverStatus}}' | grep -q 'io.containerd.snapshotter'; then
+  PLATFORM="linux/$(docker version --format '{{.Server.Arch}}')"
+  ARCHIVE_DIR="$(mktemp -d)"; trap 'rm -rf "$ARCHIVE_DIR"' EXIT
+  for img in "$EXT_IMAGE" $IMAGES; do
+    docker save --platform "$PLATFORM" -o "$ARCHIVE_DIR/image.tar" "$img"
+    kind load image-archive --name vg-cnpg "$ARCHIVE_DIR/image.tar"
+  done
+else
+  kind load docker-image --name vg-cnpg "$EXT_IMAGE" $IMAGES
+fi
 
 helm repo add cnpg https://cloudnative-pg.github.io/charts >/dev/null 2>&1 || true
 helm repo update cnpg >/dev/null

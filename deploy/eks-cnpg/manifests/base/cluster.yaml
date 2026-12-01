@@ -44,7 +44,10 @@ spec:
           reference: vg-planner-ext:0.2.0-18.4-trixie
       - name: pgvector
         image:
-          reference: ghcr.io/cloudnative-pg/pgvector:0.8.7-18-trixie
+          # A dated build, not the floating 0.8.7-18-trixie: CNPG rebuilds the
+          # floating tag, and a rebuild against a newer 18.x can fail to load on
+          # 18.4, as PostGIS's did (issues/347). This one loads on 18.4 (2026-12-01).
+          reference: ghcr.io/cloudnative-pg/pgvector:0.8.7-202611301201-18-trixie
       - name: postgis
         image:
           # 3.7.0 built 2026-11-06, on purpose: the later 3.7.0 builds (from

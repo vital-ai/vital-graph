@@ -62,8 +62,15 @@ ARG PG_MINOR=18.4
 # installs them on the held 18.4, but the library then fails to LOAD ("undefined
 # symbol: heap_datum_check"), so CREATE EXTENSION and every ST_ call fail while the
 # image builds clean. Checked on 2026-12-01 in a clean postgres:18.4 container.
+# PGDG's main repository keeps only the newest builds (3.6.4 vanished from it), so
+# its ARCHIVE repository is added too: it keeps every version, and these pins stay
+# installable after main moves on (https only, hence ca-certificates first).
 RUN set -eux; \
     apt-mark hold postgresql-18 postgresql-client-18 libpq5 postgresql-18-jit; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    echo "deb [ signed-by=/usr/local/share/keyrings/postgres.gpg.asc ] https://apt-archive.postgresql.org/pub/repos/apt trixie-pgdg-archive main" \
+        > /etc/apt/sources.list.d/pgdg-archive.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
        postgresql-18-pgvector=0.8.7-1.pgdg13+1 \

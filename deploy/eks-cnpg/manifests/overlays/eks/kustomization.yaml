@@ -2,8 +2,9 @@
 # production RDS instance (planning_rds/01 §2): 8 vCPU / 64 GB Graviton, gp3 440 GiB at
 # 12,000 IOPS / 500 MiB/s, a synchronous standby in another zone, backups to S3.
 #
-# Placeholders to set per install (all marked REPLACE_ME): the ECR image references
-# (pinned by digest), the S3 bucket, the IAM role for backups, the subnets and
+# Placeholders to set per install (all marked REPLACE_ME): the account id in the ECR
+# image references and the vg_planner image's digest (the upstream images' digests are
+# pinned in cluster-eks.yaml), the S3 bucket, the IAM role for backups, the subnets and
 # security groups the pooler's internal NLB may use (pooler-eks.yaml). Nothing here has been applied to AWS yet.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
