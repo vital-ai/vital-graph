@@ -9,7 +9,7 @@ CNPG_CHART_VERSION="${CNPG_CHART_VERSION:-0.29.1}"      # operator 1.30.1
 EXT_IMAGE="${EXT_IMAGE:-vg-planner-ext:0.2.0-18.4-trixie}"
 IMAGES="ghcr.io/cloudnative-pg/postgresql:18.4-minimal-trixie
 ghcr.io/cloudnative-pg/pgvector:0.8.7-18-trixie
-ghcr.io/cloudnative-pg/postgis-extension:3.6.4-202610221437-18-trixie"
+ghcr.io/cloudnative-pg/postgis-extension:3.7.0-202611061246-18-trixie"
 
 kind get clusters 2>/dev/null | grep -qx vg-cnpg || kind create cluster --config "$HERE/kind-config.yaml"
 kubectl config use-context kind-vg-cnpg >/dev/null

@@ -102,10 +102,47 @@ on 18.4.
   every PostGIS call the code makes returned the right answer. That is `ST_DWithin` and
   `ST_Distance` on geography (SF-LA 559.5 km), `ST_Within` with `ST_MakeEnvelope`,
   `ST_GeomFromText` and `ST_GeomFromGeoJSON`.
-- **The geo API tests were not run.** They create and search entities through
-  vectorisation, which needs `OPENAI_API_KEY`, and the scratch stack was started without
-  it. Every failure was the missing key, not PostGIS.
-- **The CloudNativePG profile (`deploy/eks-cnpg`) still pins 3.6.4.**
+- **The geo API tests pass, 40 of 40, none skipped** (`test_geo_search_api.py`,
+  `test_geo_search_integration.py`, `test_registry_search_api.py`). They ran against the
+  rebuilt test stack on a scratch EC2 instance started with `OPENAI_API_KEY`, with the
+  API and database ports tunnelled. A first run without the key failed on vectorisation
+  only.
+
+**The CloudNativePG profile now matches: PostGIS 3.7.0.**
+- **The change:** `deploy/eks-cnpg` (base `cluster.yaml`, `local/up.sh`, the EKS overlay)
+  moves from `postgis-extension:3.6.4-202610221437-18-trixie` to
+  `3.7.0-202611061246-18-trixie`.
+- **Why that build:** the newest 3.7.0 build that loads on 18.4. Every build from
+  2026-11-16 on has the same `heap_datum_check` reference.
+- **Checked by loading it the way CNPG mounts image volumes:** into
+  `postgresql:18.4-minimal-trixie`, through `extension_control_path`,
+  `dynamic_library_path` and `LD_LIBRARY_PATH=system`. Every `ST_` call above, plus
+  pgvector, gave correct results. The newest build failed the same check (the control).
+- **The profile's plugin image could not be built either, for the same reason as
+  PostGIS.** PGDG's main repository keeps only the newest minor, so
+  `postgresql-server-dev-18=18.4-1.pgdg13+1` had gone.
+  - The fix: both plugin builds (`deploy/eks-cnpg/images/vg-planner/Dockerfile`, and
+    `docker/planner-pg/Dockerfile`, which also needs `libpq-dev`) add PGDG's archive
+    repository (`apt-archive.postgresql.org`, `trixie-pgdg-archive`), which keeps every
+    version.
+  - The official `postgres` image needs `ca-certificates` first: the archive is https
+    only.
+  - Both images now build against 18.4 and pass the plugin's regression suite, 3 of 3.
+  - The archive also still has PostGIS 3.6.4. Staying on 3.6.4 that way was considered,
+    and 3.7.0 kept (2026-12-01).
+- **`deploy/eks-cnpg/local/verify.sh`: ALL PASS** on a kind cluster on the scratch
+  instance:
+  - extensions from their image volumes (`postgis 3.7.0`, `vector 0.8.7`, `vg_planner 0.2`);
+  - parameters, a synchronous standby in two zones, plugin advice applied;
+  - failover: the new primary writable after 3 s, and the committed row survived;
+  - the pooler, TLS-only, and a switchover with no 25006 errors (6 of 105 attempts
+    failed, ~3 s).
+
+  The instance's Docker 29 uses the containerd image store, which `kind load` cannot
+  import a pulled multi-platform image from. It was switched to the classic store, as on
+  the development Mac. That is an environment setting, not a profile change.
+- **The EKS overlay's image references still carry `REPLACE_ME` digests,** as before. Pin
+  the 3.7.0 digest when the images are mirrored to ECR.
 
 **Still open:** nothing makes the image fail when an extension's library cannot load. A
 build-time check would need a running server. The cheapest guard is to run `CREATE

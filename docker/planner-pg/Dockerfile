@@ -16,9 +16,16 @@ ARG PG_MINOR=18.4
 # REL_18_4's join search, and an unpinned server-dev package also pulled the
 # server forward to 18.7 (issues/347). Same pattern as
 # deploy/eks-cnpg/images/vg-planner/Dockerfile.
+# PGDG's main repository keeps only the newest minor, so the 18.4 headers come
+# from its archive repository (https only; this image ships no CA certificates,
+# hence ca-certificates first).
 RUN set -eux; \
     apt-mark hold postgresql-18 postgresql-client-18 libpq5 postgresql-18-jit; \
     v="$(dpkg-query -W -f='${Version}' postgresql-18)"; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates; \
+    echo "deb [ signed-by=/usr/local/share/keyrings/postgres.gpg.asc ] https://apt-archive.postgresql.org/pub/repos/apt trixie-pgdg-archive main" \
+        > /etc/apt/sources.list.d/pgdg-archive.list; \
     apt-get update; \
     apt-get install -y --no-install-recommends build-essential "postgresql-server-dev-18=$v" "libpq-dev=$v"; \
     rm -rf /var/lib/apt/lists/*; \

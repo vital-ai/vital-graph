@@ -13,6 +13,12 @@
 # server-dev package is pinned to the server's exact package version. A base
 # image whose PostgreSQL is not 18.4 fails the build here.
 #
+# PGDG's main repository keeps only the newest minor's packages: once 18.7 shipped,
+# `postgresql-server-dev-18=18.4-1.pgdg13+1` was no longer there and this build
+# failed (issues/347, 2026-12-01). The archive repository keeps every version, so
+# it is added as a second source, derived from the image's own pgdg.sources (same
+# signing key).
+#
 # The regression suite (inert, core-equivalence, advice) runs against a
 # throwaway cluster in that same image; a failing suite fails the build.
 #
@@ -31,6 +37,9 @@ RUN set -eux; \
     have="$(pg_config --version | awk '{print $2}')"; \
     [ "$have" = "${PG_MINOR}" ] || { echo "base image is PostgreSQL $have, vg_planner is built for ${PG_MINOR}"; exit 1; }; \
     v="$(dpkg-query -W -f='${Version}' postgresql-18)"; \
+    sed -e 's#apt.postgresql.org/pub/repos/apt#apt-archive.postgresql.org/pub/repos/apt#' \
+        -e 's#trixie-pgdg#trixie-pgdg-archive#' \
+        /etc/apt/sources.list.d/pgdg.sources > /etc/apt/sources.list.d/pgdg-archive.sources; \
     apt-get update; \
     apt-get install -y --no-install-recommends build-essential "postgresql-server-dev-18=$v"; \
     rm -rf /var/lib/apt/lists/*
