@@ -1,6 +1,6 @@
 # 355 — The UW edge type-agreement scan costs 98-293 s at a near-constant size, and is most of what type agreement still costs
 
-## Status: OPEN 2026-12-01. Measured: M1, M2, M3 and M4 all done. Production's plan is a nested loop of 3.76 M index-only probes into `rdf_quad_pkey` (5.5 GiB), chosen because the planner expects `LIMIT 1` to stop early, and since `346` the index is not warmed. With index scans off, production plans the parallel hash join measured at 4.9 s cold on the vg stack (~18 s cold scaled to production). Fix B is ready to make; not made yet.
+## Status: FIXED 2026-12-01: the edge statement runs with the index scans off (session SETs, restored after). Unit-tested (2 of the 5 new tests fail on the unfixed code; unit suite 6,469 passed, 0 failed). VERIFIED on the vg test stack with the real refresh, cold: 5.4-6.0 s against the old plan's 86.2-86.4 s. Not deployed. Expected on production: UW edge ~265 s → ~20 s or less a run.
 
 Follow-up to `354` (deployed `v0.0.107`) and to `344`'s "Not done" line about the
 write-time flag.
@@ -285,3 +285,53 @@ sequential plan is the right shape whatever the cache holds. The frame statement
 
 With B, Q2 comes down to whether the main KG space needs a verdict at all. At ~17 s a
 run, UW's rescans cost ~7 s/h, and only the write-time flag (D) gives the main KG one.
+
+## Fix (2026-12-01)
+
+`refresh_type_agreement` (`edge_type_agreement.py`) runs the EDGE statement with
+`enable_indexscan`, `enable_bitmapscan` and `enable_indexonlyscan` off
+(`_SEQUENTIAL_SETTINGS`).
+- **How:** session `SET`s, each restored in `finally` to the value read with `SHOW`
+  beforehand, as `statement_timeout` already was. A `SET LOCAL` would outlive a savepoint
+  and leak into the caller's transaction.
+- **The frame statement is left to the planner.** Production's plan for it (read-only,
+  2026-12-01):
+  - UW already runs a merge join over `quad_ps`.
+  - With the settings off, UW gets a single-process hash join the planner costs at
+    855 M, against 1.3 M for the current plan. That is unmeasured, and frame costs 25 s a
+    run.
+  - Business KG runs a nested loop, ~14 s a run; nothing points to a problem there.
+
+**Unit tests**, `tests/unit/sparql_sql/test_type_agreement_edge_scan_runs_sequentially.py`:
+- the edge scan runs with the three settings off;
+- the frame scan does not;
+- every setting is restored afterwards, including an operator's own non-default value;
+- they are restored when the scan times out.
+
+The first and the last fail on the unfixed module. `test_unprovable_agreement_is_not_rebought`'s
+fake connection now answers any `SHOW`, so the new reads are not counted as scans.
+
+**Verified on the vg test stack** (scratch EC2, `vgtest_core`, 2026-12-01).
+`test_scripts/debug/_issue355_refresh_cold.sh` drives the REAL `refresh_type_agreement`
+on `uw_prodshape`:
+- the app's maintenance job excludes the space;
+- every run starts cold: Postgres restarted and the OS page cache dropped;
+- the control is the same code with `_SEQUENTIAL_SETTINGS = ()`.
+
+| run (3 each) | fixed | control |
+|---|---:|---:|
+| edge alone | **5.4 / 6.0 / 5.5 s** | 86.2 / 86.4 / 86.4 s |
+| full refresh (frame, then edge) | frame 69.3-69.6 s, edge **5.0-6.8 s** | frame 69.2-69.4 s, edge 18.9-19.2 s |
+
+- **Every verdict is `agrees=True`, as with the old plan,** and after every run the session
+  shows the three settings `on` and `statement_timeout` back to what it was.
+- **The full refresh's edge control is faster than edge alone (19 s, not 86 s)** because
+  the frame scan runs first and warms part of the quad table. The fix does not depend on
+  that.
+- **This copy's frame scan is 69 s cold.** On production UW it is ~25 s. It is not changed
+  here: its production plan is already a merge join.
+
+**On production after deploy, check:**
+- the UW edge `ms` in `type agreement:` lines: ~265 s now, expected ~20 s or less;
+- `type_agreement[<UW>]` in the cycle line's `spaces=`: ~280-340 s now, expected about
+  the frame time plus ~20 s.
