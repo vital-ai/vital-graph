@@ -30,14 +30,23 @@ ARG PG_MINOR=18.4
 # this image: it ran 18.7 while saying 18.4, and the 2026-11-15 baselines were
 # recorded on it. So the server packages are held, the extensions are pinned to
 # builds that accept 18.4, and the build FAILS if the server is not ${PG_MINOR}.
-# PostGIS 3.6.4 matches the CloudNativePG profile.
+# PostGIS 3.7.0: PGDG dropped 3.6.4 by 2026-11-30, so a fresh build could not
+# resolve the old pin. The CloudNativePG profile still pins 3.6.4. The code uses
+# only long-standing functions (ST_DWithin, ST_Distance, ST_Within, ST_MakePoint,
+# ST_MakeEnvelope, ST_SetSRID, ST_GeomFromText, ST_GeomFromGeoJSON, geography),
+# unchanged in 3.7.
+# The FIRST 3.7.0 build, on purpose. Like pgvector above, the later rebuilds
+# (3.7.0+dfsg-1.pgdg13+2, 3.7.0+dfsg-2.pgdg13+1) were compiled against 18.7: apt
+# installs them on the held 18.4, but the library then fails to LOAD ("undefined
+# symbol: heap_datum_check"), so CREATE EXTENSION and every ST_ call fail while the
+# image builds clean. Checked on 2026-12-01 in a clean postgres:18.4 container.
 RUN set -eux; \
     apt-mark hold postgresql-18 postgresql-client-18 libpq5 postgresql-18-jit; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
        postgresql-18-pgvector=0.8.7-1.pgdg13+1 \
-       postgresql-18-postgis-3=3.6.4+dfsg-2.pgdg13+1 \
-       postgresql-18-postgis-3-scripts=3.6.4+dfsg-2.pgdg13+1; \
+       postgresql-18-postgis-3=3.7.0+dfsg-1.pgdg13+1 \
+       postgresql-18-postgis-3-scripts=3.7.0+dfsg-1.pgdg13+1; \
     rm -rf /var/lib/apt/lists/*; \
     have="$(postgres --version | awk '{print $3}')"; \
     [ "$have" = "${PG_MINOR}" ] || { echo "image runs PostgreSQL $have, pinned ${PG_MINOR}"; exit 1; }

@@ -79,3 +79,34 @@ Existing volumes (`vgtest_core`, `vgdata_corpus1`, `vgdata_uw_prodshape2`) hold 
   progress, by another session).
 - The pinned package builds will leave the PGDG repository eventually; when they do, the
   build fails loudly (by design), and the minor has to be moved deliberately.
+
+## 2026-12-01: PGDG dropped PostGIS 3.6.4; pinned to the first 3.7.0 build
+
+**Found.** A fresh build of either image failed at the pinned install on 2026-11-30:
+`Version '3.6.4+dfsg-2.pgdg13+1' for 'postgresql-18-postgis-3' was not found`. Only 3.7.0
+builds remain in PGDG. Images already built still worked; any fresh build, such as a
+scratch EC2 stack, could not be built at all.
+
+**This failure mode is worse than the one above.** The later 3.7.0 builds
+(`+dfsg-1.pgdg13+2`, `+dfsg-2.pgdg13+1`) install cleanly on the held 18.4 and the image
+builds. Then the library fails to load: `undefined symbol: heap_datum_check`, because
+they were compiled against 18.7. So `CREATE EXTENSION postgis` and every `ST_` call fail,
+while the stack starts healthy.
+
+**Fix.** Both Dockerfiles pin `3.7.0+dfsg-1.pgdg13+1`, the only 3.7.0 build that loads
+on 18.4.
+- **Checked in a clean `postgres:18.4` container:** each build installed, then
+  `CREATE EXTENSION` and one `ST_Distance` were run.
+- **Checked on the rebuilt test image (scratch EC2), on the restored `vgtest_core`
+  database (catalog 3.6.4, now running the 3.7.0 library) and on a fresh database (3.7.0):**
+  every PostGIS call the code makes returned the right answer. That is `ST_DWithin` and
+  `ST_Distance` on geography (SF-LA 559.5 km), `ST_Within` with `ST_MakeEnvelope`,
+  `ST_GeomFromText` and `ST_GeomFromGeoJSON`.
+- **The geo API tests were not run.** They create and search entities through
+  vectorisation, which needs `OPENAI_API_KEY`, and the scratch stack was started without
+  it. Every failure was the missing key, not PostGIS.
+- **The CloudNativePG profile (`deploy/eks-cnpg`) still pins 3.6.4.**
+
+**Still open:** nothing makes the image fail when an extension's library cannot load. A
+build-time check would need a running server. The cheapest guard is to run `CREATE
+EXTENSION` for every pinned extension in the image's init, and to make that fail loudly.
