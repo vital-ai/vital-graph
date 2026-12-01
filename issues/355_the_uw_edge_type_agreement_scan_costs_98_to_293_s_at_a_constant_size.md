@@ -1,6 +1,6 @@
 # 355 — The UW edge type-agreement scan costs 98-293 s at a near-constant size, and is most of what type agreement still costs
 
-## Status: OPEN 2026-11-30. M1 and M4 done. The cost is the plan's random heap reads, cold: 86 s cold against 2.3 s warm on a production-shaped copy. A sequential hash plan does the same work in 4.9 s cold and 0.7 s warm. Next: M3, production's plan (read-only, needs the VPN), and an A/B of the sequential plan against it before any change.
+## Status: OPEN 2026-12-01. Measured: M1, M2, M3 and M4 all done. Production's plan is a nested loop of 3.76 M index-only probes into `rdf_quad_pkey` (5.5 GiB), chosen because the planner expects `LIMIT 1` to stop early, and since `346` the index is not warmed. With index scans off, production plans the parallel hash join measured at 4.9 s cold on the vg stack (~18 s cold scaled to production). Fix B is ready to make; not made yet.
 
 Follow-up to `354` (deployed `v0.0.107`) and to `344`'s "Not done" line about the
 write-time flag.
@@ -185,8 +185,10 @@ What it shows:
     heap order: 2.08 M buffer accesses, 235 k distinct pages read cold.
   - The cold run is bounded by IO: ~2,700 reads/s, one at a time.
   - With the indexes cold and the heaps warm it costs 2.5 s, with only 16 k pages read.
-- **This corrects M1's reading.** 346 leaving `rdf_quad_pkey` / `quad_ps` out of the warm
-  set is not what costs 250 s. Production behaves like the *cold* column: neither the quad
+- **(Corrected by M3 below: the vg stack chose a different plan from production's.)**
+  This bullet read: "This corrects M1's reading. 346 leaving `rdf_quad_pkey` / `quad_ps`
+  out of the warm set is not what costs 250 s." That holds only for the merge plan.
+  Production probes `rdf_quad_pkey` once per edge, so for production M1's reading stands. Production behaves like the *cold* column: neither the quad
   heap pages nor the edge heap pages are resident in shared_buffers or the OS cache.
   Scaled by edges (3.5 M / 1.02 M = 3.4x), cold ≈ 290 s and warm ≈ 8-11 s, against
   production's ~265 s now and ~16 s before `v0.0.104`.
@@ -204,6 +206,63 @@ What it shows:
 - **The two plans are close in the planner's view.** The default merge plan costs 327 k
   and the sequential one 401 k, so production may well pick the same plan. M3 must show it.
 
+### M2 + M3 (2026-12-01, read-only on production, over the VPN): production probes `rdf_quad_pkey` once per edge
+
+`test_scripts/debug/_issue355_prod_readonly.py` ran in one read-only transaction:
+`EXPLAIN` only, catalog reads, `pg_stat_statements`.
+
+**Production's plan (UW space) is not the vg stack's:**
+
+    Limit  (cost=0.56..1.05 rows=1)
+      ->  Nested Loop Left Join  (cost=0.56..3332385.94 rows=6826470)
+            Filter: (rt.object_uuid IS DISTINCT FROM e.edge_type_uuid)
+            ->  Seq Scan on <uw>_edge e  (rows=3756066)
+            ->  Index Only Scan using <uw>_rdf_quad_pkey on <uw>_rdf_quad rt  (cost=0.56..0.84 rows=2)
+                  Index Cond: ((subject_uuid = e.edge_uuid) AND (predicate_uuid = '<rdf:type>'))
+
+- **It is 3.76 M index-only probes into `rdf_quad_pkey` (5.53 GiB), in edge-heap order,
+  which is random in the index.** Both heaps are 90 % all-visible, so heap fetches are
+  minor.
+- **The planner picks it because of `LIMIT 1`.**
+  - It estimates that 6.8 M rows pass the "differs" filter, so it costs the plan at its
+    first row: 1.05.
+  - On a space that agrees, no row passes, so it runs to the end.
+  - Without the limit, the nested loop costs 3.33 M against the hash join's 1.83 M.
+  - The vg stack's copy got a merge join (M4), because its sizes and stats differ. This
+    is the case the note on accepting plan fixes against the production plan warns about.
+- **So M1's reading stands for production.** Before `346` the prewarm kept
+  `rdf_quad_pkey` resident, and 3.5 M probes into a warm index took ~16 s. Since `346`
+  it is in the "NOT warmed" list, and each probe risks a read: ~250 s.
+- **The same transaction with `enable_indexscan / enable_bitmapscan / enable_indexonlyscan
+  = off`** plans the parallel hash join M4 timed:
+
+      Limit  (cost=86359.12..86359.38 rows=1)
+        ->  Gather  (Workers Planned: 2)
+              ->  Parallel Hash Right Join  (cost=85359.12..1147799.15)
+                    Hash Cond: (rt.subject_uuid = e.edge_uuid)
+                    ->  Parallel Seq Scan on <uw>_rdf_quad rt   Filter: (predicate_uuid = '<rdf:type>')
+                    ->  Parallel Hash  ->  Parallel Seq Scan on <uw>_edge e
+
+  So the candidate fix does change production's plan: it is the production A/B.
+- **Sizes:**
+  - quad heap 5.76 GiB, `rdf_quad_pkey` 5.53 GiB, `quad_ctx_pred` 5.02 GiB, `quad_ps`
+    3.18 GiB, edge heap 0.38 GiB;
+  - settings: `shared_buffers` 15.5 GiB, `work_mem` 32 MB, `hash_mem_multiplier` 4,
+    `max_parallel_workers_per_gather` 2, `random_page_cost` 1.1.
+  - The hash of 3.76 M edges is ~250 MB, so it may take a few batches at 128 MB of hash
+    memory per process. Cheap next to the reads.
+  - Production has no `pg_buffercache`, so residency was not read.
+- **M2, `pg_stat_statements` (cumulative since 2026-07-30; one bucket for every space's
+  copy of the statement, as the pgss note warns):** 5,925 calls, 160.0 k s in total, of
+  which **109.9 k s (69 %) is block read time**. Only 5.3 % of blocks are reads, but they
+  are most of the time. The statement is IO-bound, as M4 found cold.
+
+**Expected effect on production.** The hash plan reads the edge heap and the quad heap
+once, in order: ~6.1 GiB. On the vg stack it read 1.7 GiB in 4.9 s cold (~350 MB/s), so
+on production expect ~18 s cold, a few seconds warm. That is against ~265 s now and ~16 s
+before `v0.0.104`, so UW edge would cost ~7 s/h instead of ~105 s/h. It also stops this
+statement depending on what prewarm keeps.
+
 ## Candidate fix (B), not made yet
 
 `refresh_type_agreement` runs the edge statement with
@@ -212,12 +271,17 @@ transaction. It is a maintenance statement that always visits every row, so a fu
 sequential plan is the right shape whatever the cache holds. The frame statement (UW frame
 25 s) is worth the same test.
 
-Before it is made (see the note on accepting plan fixes against the production plan):
-1. **M3:** production's actual plan (`EXPLAIN`, no `ANALYZE`), through the VPN.
-2. **An A/B on production with `prod_explain_ab`:** the plan with and without the settings,
-   costs only. If production already runs a hash plan, this fix does not apply and the
-   cost is somewhere else.
-3. **On the vg stack, the frame statement** under the same conditions.
+1. ~~M3, production's plan~~ and ~~the production A/B~~: done above. Production runs the
+   nested loop, and the settings turn it into the hash join.
+2. **Still to do: the frame statement.** Production's plan, the same A/B, and timing on the
+   vg stack. UW frame costs 25 s a run, so it is a smaller prize.
+3. **The fix itself.**
+   - `SET LOCAL` inside a transaction around the edge statement in
+     `refresh_type_agreement`, or the frame statement too if step 2 shows the same.
+   - A unit test that the settings are issued and restored.
+   - A vg-stack run of the real refresh, cold.
+4. **On production after deploy:** the UW edge `ms` in the `type agreement:` line should
+   fall from ~265 s to ~20 s or less.
 
-If B holds, Q2 comes down to whether the main KG space needs a verdict at all. At ~17 s a
+With B, Q2 comes down to whether the main KG space needs a verdict at all. At ~17 s a
 run, UW's rescans cost ~7 s/h, and only the write-time flag (D) gives the main KG one.
