@@ -12,6 +12,7 @@ from pathlib import Path
 
 try:
     from minio import Minio
+    from minio.credentials import ChainedProvider, EnvAWSProvider, IamAwsProvider
     from minio.error import S3Error
     MINIO_AVAILABLE = True
 except ImportError:
@@ -107,15 +108,26 @@ class S3FileManager:
             )
             logger.info(f"Initialized MinIO client for endpoint: {endpoint_url}")
         else:
-            # AWS S3 (would need boto3 for production)
-            # For now, we'll use MinIO client with AWS endpoints
+            # AWS S3, through the MinIO client. With explicit keys, those. Without
+            # them, AWS's own credentials: AWS_ACCESS_KEY_ID/... in the
+            # environment, else the instance's or ECS task's role (IamAwsProvider
+            # reads the container credentials endpoint and refreshes before they
+            # expire). Empty keys used to be sent as they were, so every request
+            # was anonymous and S3 refused it (AccessDenied at startup on ECS).
+            # The region is passed so the client never asks S3 for it.
+            if access_key_id:
+                creds = {"access_key": access_key_id, "secret_key": secret_access_key}
+                source = "the configured keys"
+            else:
+                creds = {"credentials": ChainedProvider([EnvAWSProvider(), IamAwsProvider()])}
+                source = "the environment's AWS credentials or the task role"
             self.client = Minio(
                 f"s3.{region}.amazonaws.com",
-                access_key=access_key_id,
-                secret_key=secret_access_key,
-                secure=use_ssl
+                region=region,
+                secure=use_ssl,
+                **creds,
             )
-            logger.info(f"Initialized S3 client for region: {region}")
+            logger.info(f"Initialized S3 client for region {region}, with {source}")
         
         # Ensure bucket exists
         self._ensure_bucket_exists()
