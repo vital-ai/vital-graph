@@ -562,6 +562,11 @@ REFRESH_TIMEOUT_MS = int(_os.getenv("VG_TYPE_AGREEMENT_REFRESH_TIMEOUT_MS",
 #: cancellation says what was cancelled, a driver timeout says nothing.
 REFRESH_CLIENT_TIMEOUT_S = REFRESH_TIMEOUT_MS / 1000.0 + 30.0
 
+#: Turned off around the refresh's EDGE statement only (`issues/355`). The frame
+#: form is left alone: on production it already merges over `quad_ps`, and with
+#: these off it gets a hash join the planner costs 650x higher, unmeasured.
+_SEQUENTIAL_SETTINGS = ("enable_indexscan", "enable_bitmapscan", "enable_indexonlyscan")
+
 
 #: How long a refresh that ran out its budget is left alone (`issues/270`).
 #: Longer than the born-stale back-off: what is waited for is the space
@@ -800,13 +805,31 @@ async def refresh_type_agreement(conn, space_id: str, force: bool = False) -> li
                 prev = await conn.fetchval("SHOW statement_timeout")
                 await conn.execute(
                     f"SET statement_timeout = '{int(REFRESH_TIMEOUT_MS)}ms'")
+                # The edge form runs as a sequential hash join (issues/355).
+                # Left to itself the planner trusts `LIMIT 1` to stop at the
+                # first disagreeing edge and picks one index probe per edge;
+                # on a space that agrees nothing stops it, and production's
+                # UW space paid 3.76 M random probes into `rdf_quad_pkey`,
+                # ~250 s once that index left the prewarm set (~16 s before).
+                # Two seq scans read the same answer in order: 4.9 s cold on a
+                # production-shaped copy, where the probing plans took 86 s.
+                # Session SETs restored below, like statement_timeout above: a
+                # SET LOCAL would outlive a savepoint and leak into the
+                # caller's transaction.
+                planner = _SEQUENTIAL_SETTINGS if kind == "edge" else ()
+                prev_planner = {}
                 try:
+                    for g in planner:
+                        prev_planner[g] = await conn.fetchval(f"SHOW {g}")
+                        await conn.execute(f"SET {g} = off")
                     agrees = await conn.fetchval(
                         sql, pred_uuid,
                         timeout=REFRESH_CLIENT_TIMEOUT_S) is None
                 finally:
                     try:
                         await conn.execute(f"SET statement_timeout = '{prev}'")
+                        for g, v in prev_planner.items():
+                            await conn.execute(f"SET {g} = '{v}'")
                     except Exception:  # pragma: no cover - abort path
                         pass
             ms = int((_time.monotonic() - started) * 1000)

@@ -307,6 +307,8 @@ class TestABusySpaceIsBackedOffNotRescanned:
                 return "pred"
             if sql == "SHOW statement_timeout":
                 return "60s"
+            if sql.startswith("SHOW "):
+                return "on"             # the edge scan's planner settings (issues/355)
             self.scans += 1
             if self.moves:
                 self.churn += 48        # writes landed during the scan
