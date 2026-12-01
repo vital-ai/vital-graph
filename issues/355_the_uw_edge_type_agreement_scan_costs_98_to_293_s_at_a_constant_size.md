@@ -1,6 +1,6 @@
 # 355 — The UW edge type-agreement scan costs 98-293 s at a near-constant size, and is most of what type agreement still costs
 
-## Status: OPEN 2026-11-30. M1 done: the scan went ~16 s → ~250 s at the `v0.0.104` rollout, which shipped `346`'s prewarm order, and the indexes it probes are no longer warmed. M2 and M3 need the VPN; M4 needs the scratch stack.
+## Status: OPEN 2026-11-30. M1 and M4 done. The cost is the plan's random heap reads, cold: 86 s cold against 2.3 s warm on a production-shaped copy. A sequential hash plan does the same work in 4.9 s cold and 0.7 s warm. Next: M3, production's plan (read-only, needs the VPN), and an A/B of the sequential plan against it before any change.
 
 Follow-up to `354` (deployed `v0.0.107`) and to `344`'s "Not done" line about the
 write-time flag.
@@ -150,3 +150,74 @@ the VPN, the DMS lambda). The read-only script is
 
 M4 cannot run on the development Mac. It had 38.8 GB of swap in use on 2026-11-30, so its
 timings would be meaningless. It needs the scratch EC2 stack.
+
+### M4 (2026-12-01, vg test stack on the scratch EC2 instance): cold random heap reads, and a sequential plan avoids them
+
+`test_scripts/debug/_issue355_cold_warm.sh` ran on `vgtest_core`'s `uw_prodshape` (a copy
+of the UW space's shape):
+- 1.02 M edges, 14.4 M quads, 2.05 M of them `rdf:type`;
+- quad heap 1.6 GB, `rdf_quad_pkey` 1.5 GB, `quad_ps` 680 MB;
+- `shared_buffers` 8 GB.
+
+Method:
+- each figure is `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)` of the statement exactly as
+  `refresh_type_agreement` issues it;
+- the app container was stopped, so nothing else ran;
+- 5 runs per condition (3 for the sequential plan); every condition was within 1-3 % across
+  its runs, so the table gives the median.
+
+| plan | cold | OS cache warm | warm | heaps warm, indexes cold |
+|---|---:|---:|---:|---:|
+| **default:** Merge Left Join, `idx_edge_edge` x `quad_ps` (plain index scan) | **86.3 s** | 3.3 s | 2.3 s | 2.5 s |
+| `enable_nestloop = off` | 86.3 s (same plan) | 3.6 s | 2.4 s | 2.6 s |
+| **sequential:** index and bitmap scans off; Parallel Hash Right Join of two parallel seq scans, 2 workers | **4.9 s** | 0.75 s | 0.71 s | 0.67 s |
+
+The conditions:
+- **cold:** Postgres restarted and the OS page cache dropped before each run;
+- **OS cache warm:** Postgres restarted only;
+- **warm:** back-to-back runs;
+- **heaps warm, indexes cold:** both heaps `pg_prewarm`ed after a cold restart.
+
+What it shows:
+- **The cost is the quad heap, not the indexes.**
+  - The default plan walks `quad_ps` for the `rdf:type` range in subject order, and
+    fetches one heap row per type quad for `object_uuid`. Those fetches land in random
+    heap order: 2.08 M buffer accesses, 235 k distinct pages read cold.
+  - The cold run is bounded by IO: ~2,700 reads/s, one at a time.
+  - With the indexes cold and the heaps warm it costs 2.5 s, with only 16 k pages read.
+- **This corrects M1's reading.** 346 leaving `rdf_quad_pkey` / `quad_ps` out of the warm
+  set is not what costs 250 s. Production behaves like the *cold* column: neither the quad
+  heap pages nor the edge heap pages are resident in shared_buffers or the OS cache.
+  Scaled by edges (3.5 M / 1.02 M = 3.4x), cold ≈ 290 s and warm ≈ 8-11 s, against
+  production's ~265 s now and ~16 s before `v0.0.104`.
+  - Why the pages stopped being resident at `v0.0.104` is not measured.
+  - The candidate: prewarm passes about a minute apart re-read up to 10 GiB each (M1's
+    aside). That would churn both caches.
+  - That belongs to `346`, and is worth its own look whatever is done here.
+- **The sequential plan reads the same ~219 k pages in order**, in parallel, with no
+  per-row heap fetch.
+  - **17x faster cold, 3x faster warm.**
+  - The hash of 1.02 M edges took one batch, 72 MB per worker.
+  - Its seq scans use PostgreSQL's bulk-read ring buffer, so unlike the index plan they
+    do not evict other relations from shared_buffers.
+  - Scaled to production, cold ≈ 17 s.
+- **The two plans are close in the planner's view.** The default merge plan costs 327 k
+  and the sequential one 401 k, so production may well pick the same plan. M3 must show it.
+
+## Candidate fix (B), not made yet
+
+`refresh_type_agreement` runs the edge statement with
+`SET LOCAL enable_indexscan / enable_bitmapscan / enable_indexonlyscan = off`, in its own
+transaction. It is a maintenance statement that always visits every row, so a full
+sequential plan is the right shape whatever the cache holds. The frame statement (UW frame
+25 s) is worth the same test.
+
+Before it is made (see the note on accepting plan fixes against the production plan):
+1. **M3:** production's actual plan (`EXPLAIN`, no `ANALYZE`), through the VPN.
+2. **An A/B on production with `prod_explain_ab`:** the plan with and without the settings,
+   costs only. If production already runs a hash plan, this fix does not apply and the
+   cost is somewhere else.
+3. **On the vg stack, the frame statement** under the same conditions.
+
+If B holds, Q2 comes down to whether the main KG space needs a verdict at all. At ~17 s a
+run, UW's rescans cost ~7 s/h, and only the write-time flag (D) gives the main KG one.
