@@ -1,6 +1,6 @@
 # 355 — The UW edge type-agreement scan costs 98-293 s at a near-constant size, and is most of what type agreement still costs
 
-## Status: FIXED 2026-12-01: the edge statement runs with the index scans off (session SETs, restored after). Unit-tested (2 of the 5 new tests fail on the unfixed code; unit suite 6,469 passed, 0 failed). VERIFIED on the vg test stack with the real refresh, cold: 5.4-6.0 s against the old plan's 86.2-86.4 s. Not deployed. Expected on production: UW edge ~265 s → ~20 s or less a run.
+## Status: FIXED 2026-12-01: the edge statement runs with the index scans off (session SETs, restored after). Unit-tested (2 of the 5 new tests fail on the unfixed code; unit suite 6,469 passed, 0 failed). VERIFIED on the vg test stack with the real refresh, cold: 5.4-6.0 s against the old plan's 86.2-86.4 s. DEPLOYED 2026-12-02 03:18 UTC in `v0.0.108-prod` (task definition rev 102, 2/2 tasks, built from `53cece8d`; test service `vitalgraph-test:70` first). The production effect on the first UW edge scan is not read yet. Expected on production: UW edge ~265 s → ~20 s or less a run.
 
 Follow-up to `354` (deployed `v0.0.107`) and to `344`'s "Not done" line about the
 write-time flag.
