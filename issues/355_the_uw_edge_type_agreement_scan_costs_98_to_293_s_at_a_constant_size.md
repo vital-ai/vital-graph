@@ -1,6 +1,6 @@
 # 355 — The UW edge type-agreement scan costs 98-293 s at a near-constant size, and is most of what type agreement still costs
 
-## Status: FIXED 2026-12-01: the edge statement runs with the index scans off (session SETs, restored after). Unit-tested (2 of the 5 new tests fail on the unfixed code; unit suite 6,469 passed, 0 failed). VERIFIED on the vg test stack with the real refresh, cold: 5.4-6.0 s against the old plan's 86.2-86.4 s. DEPLOYED 2026-12-02 03:18 UTC in `v0.0.108-prod` (task definition rev 102, 2/2 tasks, built from `53cece8d`; test service `vitalgraph-test:70` first). The production effect on the first UW edge scan is not read yet. Expected on production: UW edge ~265 s → ~20 s or less a run.
+## Status: FIXED 2026-12-01: the edge statement runs with the index scans off (session SETs, restored after). Unit-tested (2 of the 5 new tests fail on the unfixed code; unit suite 6,469 passed, 0 failed). VERIFIED on the vg test stack with the real refresh, cold: 5.4-6.0 s against the old plan's 86.2-86.4 s. DEPLOYED 2026-12-02 03:18 UTC in `v0.0.108-prod` (task definition rev 102, 2/2 tasks, built from `53cece8d`; test service `vitalgraph-test:70` first). CONFIRMED on production over 19 h: UW edge 10.6-11.4 s a run (7 runs), down from ~265 s; type agreement in total ~26 s/h, down from ~125. Expected on production: UW edge ~265 s → ~20 s or less a run.
 
 Follow-up to `354` (deployed `v0.0.107`) and to `344`'s "Not done" line about the
 write-time flag.
@@ -335,3 +335,32 @@ on `uw_prodshape`:
 - the UW edge `ms` in `type agreement:` lines: ~265 s now, expected ~20 s or less;
 - `type_agreement[<UW>]` in the cycle line's `spaces=`: ~280-340 s now, expected about
   the frame time plus ~20 s.
+
+## On production after the deploy (2026-12-02, read-only CloudWatch, production streams only)
+
+`v0.0.108-prod`, task definition rev 102, rolled out 03:18 UTC. Every `type agreement:`
+line from then to 22:20 UTC (19.0 h):
+
+| space (role) | kind | runs | per run min / avg / max | total | before (`v0.0.107`, 66.9 h) |
+|---|---|---:|---|---:|---|
+| UW | edge | 7 | **10.6 / 10.9 / 11.4 s** | 76 s | 98 / 268 (median) / 293 s |
+| UW | frame | 7 | 16.8 / 44.3 / 65.8 s | 310 s | 15 / 25 (median) / 58 s |
+| business KG | frame | 7 | 13.2 / 14.7 / 16.0 s | 103 s | 12-15 s |
+| business KG | edge | 7 | **0.7 / 0.7 / 0.8 s** | 5 s | 5-7 s |
+| main KG | | 0 | | | 0 |
+| **total** | | **28** | | **495 s = ~26 s/h** | ~125 s/h |
+
+- **The fix holds on production:** UW edge took 10.9 s on average over 3.86 M edges, with
+  a 0.8 s spread across 7 runs. That is below the ~18 s cold estimate, so production reads
+  the heaps at least partly warm. The run time no longer depends on what prewarm keeps.
+- **The business KG edge scan also fell, 5-7 s → 0.7 s,** with the same plan change.
+- **Every run is ABSORBABLE.** No scan was born stale, none timed out, and no refresh
+  failed.
+- **Type agreement in total: ~26 s/h,** against ~125 s/h after `354` and ~216 s/h after
+  `349`. The largest remaining line is UW frame (~16 s/h). Its plan is unchanged, and it
+  varies 17-66 s with cache state. Not worth acting on at this size.
+- **The scans stop after 13:04 UTC.** That is consistent with `354`'s quiet gate staying
+  closed while UW is written through the US day: there are no failures or timeouts, and
+  the maintenance job ran 134 cycles since the rollout, none aborted, the last at
+  22:20 UTC. The job does not log why a space was skipped, so the gate cannot be
+  confirmed as the cause from the logs alone.
