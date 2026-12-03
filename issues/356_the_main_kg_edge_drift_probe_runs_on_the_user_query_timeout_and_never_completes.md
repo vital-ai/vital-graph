@@ -1,6 +1,6 @@
 # 356 — The main KG edge drift probe runs its last four statements on the user-query timeout, and has not completed once
 
-## Status: FIXED 2026-12-03. All five statements run under the maintenance budget, and the two report-only anti-joins have their own 6 h gate (`edge_referential`). Unit-tested: 3 of the 5 new tests fail on the unfixed code; unit suite 6,476 passed, 17 skipped, 0 failed. VERIFIED on the vg stack with the real probe and a pool fence shorter than the anti-joins: the fence cancels `dangling_endpoints` run on it directly, and the probe completes. Cause CONFIRMED on production 2026-12-03 (read-only): `unreferenced_kg_objects` takes 65.4 s against a 60 s `statement_timeout`. The main KG edge table needs no repair. Expected after deploy: the main KG space's probe completes in ~160 s, at most once per 6 h.
+## Status: FIXED 2026-12-03. DEPLOYED 2026-12-03 17:44 UTC in `v0.0.109-prod` (task definition rev 103, 2/2 tasks; test service `vitalgraph-test:71` first). FIRST CYCLE CONFIRMED: the main KG space's probe completed in 303.9 s with no timeout, and no `TIMED OUT` since the rollout. The steady-state runs (~6 h apart) are still to be read. All five statements run under the maintenance budget, and the two report-only anti-joins have their own 6 h gate (`edge_referential`). Unit-tested: 3 of the 5 new tests fail on the unfixed code; unit suite 6,476 passed, 17 skipped, 0 failed. VERIFIED on the vg stack with the real probe and a pool fence shorter than the anti-joins: the fence cancels `dangling_endpoints` run on it directly, and the probe completes. Cause CONFIRMED on production 2026-12-03 (read-only): `unreferenced_kg_objects` takes 65.4 s against a 60 s `statement_timeout`. The main KG edge table needs no repair. Expected after deploy: the main KG space's probe completes in ~160 s, at most once per 6 h.
 
 Found while confirming `355` on production (`v0.0.108`, rev 102).
 
@@ -244,3 +244,33 @@ fixture and are not news.
 - Its `edge_integrity[<main KG>]` time in the cycle line is ~160 s when the
   anti-joins run, and ~47 s when only the drift count does.
 - Neither happens more than about once per 6 h.
+
+## Deployed (2026-12-03): first cycle on production
+
+`v0.0.109-prod` was rolled out at 17:44 UTC (task definition rev 103, 2/2 tasks). The
+restart cleared the in-memory gates, so the first maintenance cycle ran every probe on
+every space. That cycle's line (18:26:18 UTC, read-only, CloudWatch):
+
+| space (role) | `edge_integrity` |
+|---|---:|
+| main KG | **303.9 s, completed** |
+| UW | 78.5 s |
+| actions KG | 56.4 s |
+| lead (production) | 48.8 s |
+| lead (data) | 18.7 s |
+| business KG | 11.0 s |
+| wordnet | 7.8 s |
+| events KG | 1.1 s |
+
+- **No `drift probe TIMED OUT`** between the rollout and 18:26 UTC. Before the fix, every
+  attempt on the main KG space since at least 2026-11-20 had timed out.
+- **No dangling or unreachable warning for the main KG space.** That matches the
+  2026-12-03 read-only measurement: 0 / 0 and 0 / 0. The only `UNREACHABLE OBJECTS`
+  line was wordnet's 285,348 frames, which it logged before this change too.
+- **303.9 s is about twice the ~160 s expected.** This was the first cycle after a
+  restart, with a cold cache, and the same cycle also ran
+  `entity_slot_sort_integrity` (1,092.8 s). The 2026-12-03 measurement ran into a
+  warmer cache. It is still inside the 15-minute budget.
+- **Still to read:** the next runs on the main KG space, about 6 h apart. Each should
+  log no timeout, take ~47 s for the drift count alone, and ~160 s when the two
+  anti-joins run, about once per 6 h.
