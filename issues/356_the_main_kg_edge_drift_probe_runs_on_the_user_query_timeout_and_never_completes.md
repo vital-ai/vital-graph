@@ -145,10 +145,19 @@ the 5-run rule, so treat the figures as one sample.
 
 Moving all four statements under the maintenance budget (plan step 2) is enough to make
 the probe complete. A full run then costs ~160 s on the main KG space: drift 46 s,
-dangling 47 s, unreferenced 65 s. That cost recurs every time the space is written to,
-since `probe_data_changed` gates only on writes. Whether the two anti-joins need their own
-longer interval is a separate decision. On this read both found nothing, and the main
-KG's edge table has been consistent.
+dangling 47 s, unreferenced 65 s. **It is held to once per 6 h on the main KG space, which is written
+continuously.** The write gate alone would let it run every cycle, but `edge_table_drift`
+is in `349`'s `INTERVAL_GATED_PROBES` (`PROBE_MIN_INTERVAL_S` 6 h). The `continue` on that
+gate skips all five statements, not only the drift count. That interval is why
+production's attempts ran ~6 h apart after the restart, while the back-off was still
+1-4 h. So the fixed probe costs ~160 s per 6 h, ~27 s/h.
+
+**The exception is a probe that does not converge.** If drift passes `EDGE_DRIFT_MIN_ABS`,
+`_probe_unconverged` overrides the interval, and the whole probe, anti-joins included,
+runs every cycle until the backfill catches up. On a continuously written space that is
+~160 s a cycle for as long as the repair takes. Whether the two anti-joins, which only
+report and never trigger a repair, should keep their own interval instead of following
+the drift count's convergence is a separate decision. On this read both found nothing.
 
 ## Plan
 
