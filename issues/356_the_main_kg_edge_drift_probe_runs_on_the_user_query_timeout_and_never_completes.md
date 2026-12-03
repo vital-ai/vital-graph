@@ -1,6 +1,6 @@
 # 356 — The main KG edge drift probe runs its last four statements on the user-query timeout, and has not completed once
 
-## Status: OPEN 2026-12-02. The cause is inferred from the code and production's timings. Measured on the vg stack 2026-12-02 at 1.02 M edge rows: every statement completes in 7 s or less, so the cancel does not reproduce at that size. The likely statement is `edge_table_dangling_endpoints`: 2 index probes per edge row, 13.6 M on production.
+## Status: OPEN 2026-12-02. Cause CONFIRMED on production 2026-12-03 (read-only): `unreferenced_kg_objects` takes 65.4 s on the main KG space, and production's `statement_timeout` is 60 s. `edge_table_dangling_endpoints` takes 47.4 s, 13 s under it. The vg stack (1.02 M edge rows) did not reproduce it. On this read, the main KG edge table needs no repair: no drift, orphans, dangling endpoints or unreachable objects.
 
 Found while confirming `355` on production (`v0.0.108`, rev 102).
 
@@ -103,6 +103,52 @@ Naming the statement for certain needs one of two runs:
 
 The fix in the plan doesn't depend on which statement it is: all four move under the
 maintenance budget.
+
+## Measured on production (2026-12-03 14:05 UTC, read-only): `unreferenced_kg_objects` passes 60 s
+
+`test_scripts/debug/_issue356_prod_probe_timing.py`: one read-only transaction with
+`statement_timeout` 15 min. Each statement ran once, in the probe's order, on the main KG
+space. The two anti-joins ran as `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)`. Only one run
+was made because production is IOPS-bound and this is the probe's own work; that breaks
+the 5-run rule, so treat the figures as one sample.
+
+| statement | time | result |
+|---|---:|---|
+| drift: quad `count(DISTINCT ...)` | 45.9 s | 7,985,977 |
+| drift: edge `count(*)` | 1.0 s | 7,985,977 |
+| `edge_table_orphan_rate` (200 sampled) | 0.2 s | 0 |
+| untyped: NULL count | 0.0 s | 0 |
+| `edge_table_dangling_endpoints` | 47.4 s | 0 / 0 |
+| `unreferenced_kg_objects` | **65.4 s** | 0 frames / 0 slots |
+
+- **Production's limit is 60 s.** `statement_timeout` is 60,000 ms from the parameter group
+  (`pg_settings.reset_val`). The only per-database override is `lock_timeout=10s`.
+- **`unreferenced_kg_objects` passes 60 s,** so it is the statement cancelled.
+  `edge_table_dangling_endpoints` finishes 13 s under the limit, which leaves no headroom:
+  most of its time is the source half's cold reads (235 k reads, 77 s of I/O across three
+  processes).
+- **The arithmetic matches the logs.** 45.9 + 1.0 + 0.2 + 47.4 + 60 (cancel) ≈ 155 s. The
+  logged attempts took 104-167 s, and the spread follows how much of the drift count and
+  the dangling probe was already cached.
+- **Where `unreferenced_kg_objects` spends its time:** the slot half merges 5.48 M slot
+  subjects against 7.99 M edge rows, both read in index order. That is 204 k reads and
+  48 s of I/O. The frame half (2.13 M frames, hash anti-join) takes ~4 s.
+- **The scratch prediction was wrong about which statement.** On scratch,
+  `edge_table_dangling_endpoints` was the slowest, so I expected it to be the one
+  cancelled. At production's size and on production's storage, the slot merge costs more.
+- **The data is clean.** The edge table matches the quads exactly (7,985,977 both
+  ways), with 0 orphans in the sample, 0 dangling sources or destinations, and 0
+  unreachable frames or slots. So 12+ days without the probe cost no repairs. The cost is
+  ~155 s an attempt and a probe that can't report anything.
+
+### What this changes in the fix
+
+Moving all four statements under the maintenance budget (plan step 2) is enough to make
+the probe complete. A full run then costs ~160 s on the main KG space: drift 46 s,
+dangling 47 s, unreferenced 65 s. That cost recurs every time the space is written to,
+since `probe_data_changed` gates only on writes. Whether the two anti-joins need their own
+longer interval is a separate decision. On this read both found nothing, and the main
+KG's edge table has been consistent.
 
 ## Plan
 
