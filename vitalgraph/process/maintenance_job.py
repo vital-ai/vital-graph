@@ -634,6 +634,9 @@ INTERVAL_GATED_PROBES = frozenset({
     "edge_table_drift",
     "frame_slot_integrity",
     "frame_entity_drift",
+    # `issues/356`: the edge probe's two report-only anti-joins
+    # (dangling endpoints, unreachable frames/slots), ~113 s on the main KG.
+    "edge_referential",
 })
 #: (probe, space) -> monotonic time the gate last opened
 _probe_last_open: Dict[Tuple[str, str], float] = {}
@@ -2405,48 +2408,73 @@ class MaintenanceJob:
                         mark_probe_converged(
                             space_id, "edge_table_drift",
                             (src_quads - edge_rows) <= EDGE_DRIFT_MIN_ABS)
-                    # Counts agreeing does not mean the rows are right. A space
-                    # reloaded in place leaves an edge table that is a faithful
-                    # materialisation of the PREVIOUS contents — same size,
-                    # disjoint set, every count check green and every frame
-                    # traversal returning nothing (issues/041). Only a
-                    # referential probe sees that.
-                    orphan_rate = await edge_table_orphan_rate(
-                        conn, space_id, timeout=PROBE_CLIENT_TIMEOUT_S)
-                    # Capability, NOT drift. A NULL edge_type_uuid means the row
-                    # will not match a typed traversal; it does not mean the row
-                    # is stale. The usual cause is simply that the column was
-                    # added by a migration and not yet backfilled, in which case
-                    # every row reads NULL and nothing is wrong. Orphan
-                    # detection stays with the referential probe above.
-                    untyped_rate = await edge_table_untyped_rate(conn, space_id)
-                    # Is the graph still CONNECTED — a different question from
-                    # both probes above, and the one nothing was asking. They
-                    # ask whether a row is stale; this asks whether the node it
-                    # points at still exists. A row can be a faithful copy of a
-                    # live edge quad and still reference a deleted node.
-                    #
-                    # Production carried 298 such rows of 3,466,543, holding up
-                    # 298 intact frames and 828 intact slots, and nothing
-                    # detected them — they surfaced through an entity_slot_sort
-                    # shortfall several inferences away (`issues/212`).
-                    dangling = await edge_table_dangling_endpoints(
-                        conn, space_id, timeout=PROBE_CLIENT_TIMEOUT_S)
-                    # And the shape that probe CANNOT see. It follows arrows,
-                    # so it needs one to follow; an edge OBJECT deleted whole
-                    # leaves nothing dangling and an unreachable subgraph in
-                    # silence. Measured on a dev space the dangling probe had
-                    # just called clean: 3 frames that nothing pointed at,
-                    # holding 5 slots with values.
-                    unref = await unreferenced_kg_objects(
-                        conn, space_id, timeout=PROBE_CLIENT_TIMEOUT_S)
+                        # EVERY STATEMENT BELOW IS INSIDE THE BUDGET TOO
+                        # (`issues/356`). They used to sit after this block, so
+                        # they ran on the pool's restored fence, production's
+                        # 60 s user-query limit. `unreferenced_kg_objects` takes
+                        # 65.4 s on the main KG space (7.99 M edge rows), so the
+                        # probe was cancelled on every attempt there from at
+                        # least 2026-11-20, ~155 s each, and never reported.
+                        #
+                        # Counts agreeing does not mean the rows are right. A space
+                        # reloaded in place leaves an edge table that is a faithful
+                        # materialisation of the PREVIOUS contents — same size,
+                        # disjoint set, every count check green and every frame
+                        # traversal returning nothing (issues/041). Only a
+                        # referential probe sees that.
+                        orphan_rate = await edge_table_orphan_rate(
+                            conn, space_id, timeout=PROBE_CLIENT_TIMEOUT_S)
+                        # Capability, NOT drift. A NULL edge_type_uuid means the row
+                        # will not match a typed traversal; it does not mean the row
+                        # is stale. The usual cause is simply that the column was
+                        # added by a migration and not yet backfilled, in which case
+                        # every row reads NULL and nothing is wrong. Orphan
+                        # detection stays with the referential probe above.
+                        untyped_rate = await edge_table_untyped_rate(conn, space_id)
+                        # THE TWO REPORT-ONLY PROBES HAVE THEIR OWN GATE
+                        # (`issues/356`). Together they are ~113 s on the main KG
+                        # space, and they never trigger a repair. Under the drift
+                        # gate alone they would follow its convergence: while a
+                        # backfill is catching up, the drift probe runs every
+                        # cycle, and on a continuously written space so would
+                        # these. Their own interval-gated key holds them to
+                        # `PROBE_MIN_INTERVAL_S` regardless.
+                        dangling = unref = None
+                        if await probe_data_changed(
+                                conn, space_id, "edge_referential"):
+                            # Is the graph still CONNECTED — a different question
+                            # from both probes above, and the one nothing was
+                            # asking. They ask whether a row is stale; this asks
+                            # whether the node it points at still exists. A row
+                            # can be a faithful copy of a live edge quad and still
+                            # reference a deleted node.
+                            #
+                            # Production carried 298 such rows of 3,466,543,
+                            # holding up 298 intact frames and 828 intact slots,
+                            # and nothing detected them — they surfaced through an
+                            # entity_slot_sort shortfall several inferences away
+                            # (`issues/212`).
+                            dangling = await edge_table_dangling_endpoints(
+                                conn, space_id, timeout=PROBE_CLIENT_TIMEOUT_S)
+                            # And the shape that probe CANNOT see. It follows
+                            # arrows, so it needs one to follow; an edge OBJECT
+                            # deleted whole leaves nothing dangling and an
+                            # unreachable subgraph in silence. Measured on a dev
+                            # space the dangling probe had just called clean: 3
+                            # frames that nothing pointed at, holding 5 slots
+                            # with values.
+                            unref = await unreferenced_kg_objects(
+                                conn, space_id, timeout=PROBE_CLIENT_TIMEOUT_S)
+                            # Report-only: nothing is left outstanding.
+                            mark_probe_converged(
+                                space_id, "edge_referential", True)
             except asyncpg.UndefinedTableError:
                 continue  # space has no edge table (e.g. non-KG) — skip
             except Exception as exc:
                 log_probe_failure("edge_integrity", space_id, exc)
                 continue
             clear_probe_backoff("edge_integrity", space_id)
-            if unref["frames"] or unref["slots"]:
+            if unref and (unref["frames"] or unref["slots"]):
                 # REPORTS, like its sibling, and for the same reason: what is
                 # unreachable is still DATA, and deleting it destroys the only
                 # evidence of how it got that way.
@@ -2465,7 +2493,7 @@ class MaintenanceJob:
                     "anything hanging below them is unreachable too and not "
                     "counted. See issues/212.",
                     space_id, unref["frames"], unref["slots"])
-            if dangling["dangling_source"] or dangling["dangling_dest"]:
+            if dangling and (dangling["dangling_source"] or dangling["dangling_dest"]):
                 # REPORTS, does not repair and does not gate. Deleting a
                 # dangling row would destroy the only remaining evidence of
                 # what was orphaned, and the surviving frames and slots below
