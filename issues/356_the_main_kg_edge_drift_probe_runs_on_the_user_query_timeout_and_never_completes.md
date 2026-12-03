@@ -1,6 +1,6 @@
 # 356 — The main KG edge drift probe runs its last four statements on the user-query timeout, and has not completed once
 
-## Status: OPEN 2026-12-02. The cause is inferred from the code and production's timings; which of the four statements is cancelled is not yet measured.
+## Status: OPEN 2026-12-02. The cause is inferred from the code and production's timings. Measured on the vg stack 2026-12-02 at 1.02 M edge rows: every statement completes in 7 s or less, so the cancel does not reproduce at that size. The likely statement is `edge_table_dangling_endpoints`: 2 index probes per edge row, 13.6 M on production.
 
 Found while confirming `355` on production (`v0.0.108`, rev 102).
 
@@ -60,6 +60,49 @@ nothing", and added the back-off without asking which statement was cancelled.
 `edge_table_dangling_endpoints` and `unreferenced_kg_objects`, which are unsampled
 anti-joins. Their docstrings say "seconds on 3.4 M rows", but the main KG edge table is
 larger. `edge_table_orphan_rate` samples 200 rows, and `edge_table_untyped_rate` is cheap.
+
+## Measured on the vg stack (scratch EC2, 2026-12-02): too small to reproduce
+
+`test_scripts/debug/_issue356_edge_probe_timings.sh`, on `uw_prodshape`, the largest KG
+space in `vgtest_core`: 1.02 M edge rows and 14.4 M quads. Production's main KG has 6.8 M
+edge rows and ~79 M quads. Postgres was restarted and the OS page cache dropped first. Five
+runs each, with `statement_timeout` at 15 min:
+
+| statement | min | median | max (first run, cold) |
+|---|---:|---:|---:|
+| drift: quad `count(DISTINCT ...)` | 2.9 s | 2.9 s | 3.3 s |
+| drift: edge `count(*)` | 0.0 s | 0.0 s | 0.0 s |
+| `edge_table_orphan_rate` | 0.0 s | 0.0 s | 0.1 s |
+| untyped: NULL count | 0.0 s | 0.0 s | 0.0 s |
+| `edge_table_dangling_endpoints` | 3.0 s | 3.0 s | **6.6 s** |
+| `unreferenced_kg_objects` | 0.6 s | 0.6 s | 4.0 s |
+
+At 60 s, all six completed. **The cancel does not reproduce at this size**, so the
+measurement doesn't settle which statement production loses.
+
+Where it points:
+
+- **`edge_table_dangling_endpoints` is the one whose cost grows with the edge table and
+  with a cold cache.** Its plan is two nested-loop anti-joins, each probing
+  `quad_subj` once per edge row: 2 × 1,023,119 probes and 7.2 M buffer hits, all
+  in cache here. On production that is 2 × 6.8 M = 13.6 M probes into the main KG quad
+  index. This is the same pattern as `355`, where 3.76 M index probes ran ~16 s warm and
+  ~250 s cold on production's storage. Scaled linearly from this run, it is 20-45 s with
+  the index cached, and far more without it.
+- **`unreferenced_kg_objects` uses a hash anti-join and a merge anti-join**, each a
+  single pass with no per-row probes. It is the cheaper of the two at any size.
+- **`edge_table_untyped_rate` cannot be the cancelled statement.** It catches every
+  exception and returns 0.0 (the "column not migrated" path), so a timeout there would
+  not reach `log_probe_failure`. That is a smaller defect of its own: a timed-out count
+  reads as "nothing untyped".
+
+Naming the statement for certain needs one of two runs:
+
+- a read-only timing of `edge_table_dangling_endpoints` on production (on request), or
+- a vg-stack space at production's size, which `vgtest_core` does not have.
+
+The fix in the plan doesn't depend on which statement it is: all four move under the
+maintenance budget.
 
 ## Plan
 
