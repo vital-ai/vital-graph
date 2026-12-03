@@ -1,6 +1,6 @@
 # 356 — The main KG edge drift probe runs its last four statements on the user-query timeout, and has not completed once
 
-## Status: OPEN 2026-12-02. Cause CONFIRMED on production 2026-12-03 (read-only): `unreferenced_kg_objects` takes 65.4 s on the main KG space, and production's `statement_timeout` is 60 s. `edge_table_dangling_endpoints` takes 47.4 s, 13 s under it. The vg stack (1.02 M edge rows) did not reproduce it. On this read, the main KG edge table needs no repair: no drift, orphans, dangling endpoints or unreachable objects.
+## Status: FIXED 2026-12-03. All five statements run under the maintenance budget, and the two report-only anti-joins have their own 6 h gate (`edge_referential`). Unit-tested: 3 of the 5 new tests fail on the unfixed code; unit suite 6,476 passed, 17 skipped, 0 failed. VERIFIED on the vg stack with the real probe and a pool fence shorter than the anti-joins: the fence cancels `dangling_endpoints` run on it directly, and the probe completes. Cause CONFIRMED on production 2026-12-03 (read-only): `unreferenced_kg_objects` takes 65.4 s against a 60 s `statement_timeout`. The main KG edge table needs no repair. Expected after deploy: the main KG space's probe completes in ~160 s, at most once per 6 h.
 
 Found while confirming `355` on production (`v0.0.108`, rev 102).
 
@@ -176,3 +176,71 @@ the drift count's convergence is a separate decision. On this read both found no
 5. **After the deploy:** on production, the main KG space logs a completed probe, with a
    drift figure, instead of `TIMED OUT`. If the drift is large, the backfill that follows is
    the real cost. Read that before calling this done.
+
+## Fix (2026-12-03)
+
+`_run_edge_integrity` (`vitalgraph/process/maintenance_job.py`):
+
+- **Every statement runs inside `maintenance_timeouts`:** orphan rate, untyped rate,
+  dangling endpoints and unreachable objects, alongside the drift count. The reports
+  after the block read the results only.
+- **`edge_referential`, a gate of its own for the two report-only anti-joins**
+  (`edge_table_dangling_endpoints`, `unreferenced_kg_objects`). It is added to
+  `INTERVAL_GATED_PROBES` and marked converged after each run, since the two only
+  report. It is checked only when the drift gate is open, so a space with no writes
+  skips all five statements as before. Its key's interval holds the two to
+  `PROBE_MIN_INTERVAL_S` (6 h) even while an unconverged drift (a backfill catching
+  up) reopens the drift gate every cycle.
+- **When the anti-joins are held,** `dangling` and `unref` are `None` and their
+  warnings are skipped.
+
+Not changed: `edge_table_untyped_rate` still catches every exception and returns 0.0. A
+timeout there would still read as "nothing untyped". With the 15-minute budget, and at
+0.0 s on production, that no longer matters here.
+
+### Tests
+
+New file: `tests/unit/test_edge_probe_runs_inside_the_maintenance_budget.py`. Its fake
+connection tracks `statement_timeout` the way PostgreSQL does.
+
+- every statement runs at the maintenance budget, not the pool's 60 s (fails on the old
+  code);
+- with drift unconverged and the space written, the anti-joins wait out the interval
+  (fails on the old code);
+- after the interval, on a written space, they run again;
+- with the drift gate closed, nothing runs;
+- `edge_referential` is interval-gated (fails on the old code).
+
+`tests/unit/test_probe_min_interval.py`'s set of opted-in probes now includes
+`edge_referential`.
+
+Results: the targeted files (this one, `test_probe_min_interval`,
+`test_maintenance_edge_integrity_conn`, `test_maintenance_probe_visibility`) all
+passed, 35 tests. Unit suite: 6,476 passed, 17 skipped, 0 failed.
+
+### Verified on the vg stack (scratch EC2, 2026-12-03)
+
+`test_scripts/debug/_issue356_probe_completes_verify.sh`: the image was rebuilt from
+the fixed tree, and the space was excluded from the app's own maintenance job. The
+script runs the real `_run_edge_integrity` on `uw_prodshape`, with a pool whose
+`statement_timeout` is 2 s. That is shorter than the anti-joins there (3-7 s), which
+puts them where production's are against its 60 s fence.
+
+    pool fence: 2s
+    control: dangling_endpoints on the pool fence CANCELLED after 2.0s (what the old code ran into)
+    probe: wall 12.1s, returned None
+    probe: completed, no timeout
+    probe report: edge_table DANGLING ENDPOINTS: uw_prodshape has 9240 row(s) ... and 2599 ...
+    gate: edge_referential opened = True
+    fence left on a pool connection afterwards: 2s
+
+Both anti-joins ran and reported. The fence came back unchanged after the probe.
+`uw_prodshape`'s 9,240 / 2,599 dangling rows belong to the synthetic production-shaped
+fixture and are not news.
+
+### After the deploy (on production)
+
+- The main KG space logs no `edge_integrity: drift probe TIMED OUT`.
+- Its `edge_integrity[<main KG>]` time in the cycle line is ~160 s when the
+  anti-joins run, and ~47 s when only the drift count does.
+- Neither happens more than about once per 6 h.

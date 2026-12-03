@@ -44,7 +44,7 @@ async def _gate(st, probe, space="sp"):
 def test_the_opted_in_probes_are_the_ones_that_only_warn_or_repair():
     assert M.INTERVAL_GATED_PROBES == {
         "entity_slot_sort_row_shortfall", "edge_table_drift",
-        "frame_slot_integrity", "frame_entity_drift"}
+        "frame_slot_integrity", "frame_entity_drift", "edge_referential"}
     # Read-path markers and blocks; delaying it can serve a fast path on stale coverage.
     assert "entity_slot_sort_coverage" not in M.INTERVAL_GATED_PROBES
     # Has its own per-space schedule.
