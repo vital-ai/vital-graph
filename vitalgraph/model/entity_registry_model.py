@@ -122,7 +122,9 @@ class EntityUpdateRequest(BaseModel):
 class SameAsCreateRequest(BaseModel):
     source_entity_id: str
     target_entity_id: str
-    relationship_type: str = Field('same_as', description="same_as, merged_into, acquired_by, superseded_by")
+    relationship_type: str = Field(
+        'same_as', description="same_as, merged_into, superseded_by. An acquisition is not "
+                               "identity: record it as an `acquired_by` relationship instead.")
     confidence: Optional[float] = Field(None, ge=0.0, le=1.0)
     reason: Optional[str] = None
     created_by: Optional[str] = None
@@ -632,6 +634,11 @@ class EntityEnvelope(ResultStatus):
 class IdentifierEnvelope(ResultStatus):
     status: OperationStatus = OperationStatus.FOUND
     identifier: Optional[IdentifierResponse] = None
+    holder_entity_id: Optional[str] = Field(
+        default=None,
+        description="On ALREADY_EXISTS: the entity holding the value. With `identifier` set it "
+                    "is this entity (the add was a no-op); with `identifier` null it is another "
+                    "entity holding a declared-unique value.")
 
 
 class AliasEnvelope(ResultStatus):
@@ -838,3 +845,106 @@ TopicNearResult = EntitySearchResult
 TopicNearResponse = EntitySearchResponse
 EntitiesNearResult = EntitySearchResult
 EntitiesNearResponse = EntitySearchResponse
+
+
+# ------------------------------------------------------------------
+# Batch identifier operations (R1 lookup-batch, R2 count-batch,
+# R4 add-batch) and capabilities (G12)
+# ------------------------------------------------------------------
+# Request bodies are parsed inside the handlers, not by FastAPI, so that a
+# malformed or over-limit request is an INVALID_REQUEST in a 200 body (G1),
+# never a 422. The request models below are what the client sends.
+
+class IdentifierPair(BaseModel):
+    namespace: str
+    value: str
+
+
+class IdentifierLookupBatchRequest(BaseModel):
+    pairs: List[IdentifierPair]
+    include_identifiers: Optional[List[str]] = Field(
+        default=None, description="Return each matched entity's active identifiers in these namespaces")
+    include_counts: Optional[List[str]] = Field(
+        default=None, description="Return each matched entity's count of distinct active values per namespace")
+    max_entities_per_pair: Optional[int] = Field(default=None, description="Default 20, max 100")
+    max_identifiers_per_entity: Optional[int] = Field(default=None, description="Default 100, max 100")
+    resolve_merged: bool = Field(
+        default=False, description="Classify each merged match's same-as chain; set canonical_entity_id "
+                                   "and include the canonical entity only when the chain is `resolved`")
+
+
+class IdentifierBatchMatch(BaseModel):
+    namespace: str
+    value: str
+    entity_id: str
+
+
+class IdentifierLookupBatchResponse(ResultStatus):
+    """R1. `status` is found / empty / invalid_request / query_failed; completeness is
+    `complete` + `unanswered`, never a status.
+
+    `entities` maps entity_id to a dict with `type_key` and `entity_status`, plus,
+    only when requested: `resolution` and `canonical_entity_id` (merged entities,
+    with resolve_merged), `via_merge` (a canonical entity that matched no pair),
+    `identifiers` and `identifiers_truncated`, `counts`.
+    """
+    status: OperationStatus = OperationStatus.FOUND
+    complete: bool = True
+    matches: List[IdentifierBatchMatch] = Field(default_factory=list)
+    entities: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    not_found: List[IdentifierPair] = Field(default_factory=list)
+    capped: List[IdentifierPair] = Field(default_factory=list)
+    unanswered: List[IdentifierPair] = Field(default_factory=list)
+
+
+class IdentifierCountBatchRequest(BaseModel):
+    entity_ids: List[str]
+    namespaces: List[str]
+
+
+class IdentifierCountBatchResponse(ResultStatus):
+    """R2. Distinct active values per namespace for each existing, non-deleted id."""
+    status: OperationStatus = OperationStatus.FOUND
+    counts: Dict[str, Dict[str, int]] = Field(default_factory=dict)
+    unknown_ids: List[str] = Field(default_factory=list)
+    deleted_ids: List[str] = Field(default_factory=list)
+
+
+class IdentifierAddBatchItem(BaseModel):
+    entity_id: str
+    identifier_namespace: str
+    identifier_value: str
+    is_primary: bool = False
+    created_by: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class IdentifierAddBatchRequest(BaseModel):
+    items: List[IdentifierAddBatchItem]
+
+
+class IdentifierAddBatchResult(BaseModel):
+    """One R4 item, in request order. `status`: created / already_exists /
+    invalid_request / store_failed."""
+    index: int
+    status: OperationStatus
+    entity_id: Optional[str] = None
+    identifier_namespace: Optional[str] = None
+    identifier_value: Optional[str] = None
+    identifier: Optional[IdentifierResponse] = None
+    holder_entity_id: Optional[str] = None
+    message: str = ""
+
+
+class IdentifierAddBatchResponse(ResultStatus):
+    """R4. `results` is null when the request itself was rejected (no item looked at)."""
+    status: OperationStatus = OperationStatus.OK
+    results: Optional[List[IdentifierAddBatchResult]] = None
+
+
+class RegistryCapabilitiesResponse(ResultStatus):
+    """G12. Static per release: the contract features this server implements."""
+    status: OperationStatus = OperationStatus.OK
+    features: List[str] = Field(default_factory=list)
+    limits: Dict[str, Any] = Field(default_factory=dict)
+    server_version: Optional[str] = None

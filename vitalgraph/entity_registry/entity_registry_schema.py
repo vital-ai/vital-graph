@@ -406,6 +406,11 @@ class EntityRegistrySchema:
         ('customer_of', 'Customer Of', 'Purchases goods/services from an entity', 'supplier_to'),
         ('board_member_of', 'Board Member Of', 'Serves on the board of an entity', 'has_board_member'),
         ('has_board_member', 'Has Board Member', 'Has a person on its board', 'board_member_of'),
+        # An acquisition is a relationship between two entities that both go on
+        # existing, not identity: it is not a same-as link (which would mark the
+        # acquired entity merged and resolve callers to the acquirer).
+        ('acquired_by', 'Acquired By', 'Was acquired by an entity', 'acquirer_of'),
+        ('acquirer_of', 'Acquirer Of', 'Acquired an entity', 'acquired_by'),
     ]
 
     MIGRATIONS = [

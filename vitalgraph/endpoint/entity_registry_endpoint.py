@@ -7,9 +7,9 @@ same-as mappings, entity types, and change logs.
 
 import json
 import logging
-from typing import Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 
 from ..model.result_status import OperationStatus
 from ..model.entity_registry_model import (
@@ -85,13 +85,46 @@ from ..model.entity_registry_model import (
     SameAsEnvelope,
     EntityLookupResponse,
     MetadataListResponse,
+    IdentifierLookupBatchRequest,
+    IdentifierLookupBatchResponse,
+    IdentifierCountBatchRequest,
+    IdentifierCountBatchResponse,
+    IdentifierAddBatchResponse,
+    RegistryCapabilitiesResponse,
 )
 from ..entity_registry.entity_registry_id import entity_id_to_uri
-from ..entity_registry.entity_identifier_ops import IdentifierClaimed
+from ..entity_registry.entity_identifier_ops import (
+    IdentifierAlreadyHeld, IdentifierClaimed, IdentifierStoreFailed)
+from ..entity_registry.entity_identifier_batch_ops import BatchQueryFailed, LIMITS as BATCH_LIMITS
 from ..entity_registry.entity_registry_search import EntityRegistrySearch
 
 
 logger = logging.getLogger(__name__)
+
+# G12: the contract features this release implements. Static per release, not
+# per install: a client checks for `idempotent_identifier_add` before it stops
+# reading before it adds, and for an endpoint's feature before calling it.
+REGISTRY_FEATURES = [
+    "lookup_batch", "count_batch", "add_batch", "idempotent_identifier_add",
+    "holder_entity_id", "resolve_merged",
+]
+
+
+def _parse_body(model, body):
+    """Parse a request body into `model`; (instance, None) or (None, message).
+
+    Done in the handler rather than by FastAPI so a malformed body is an
+    INVALID_REQUEST in a 200 body (G1), never a 422.
+    """
+    from pydantic import ValidationError
+    if not isinstance(body, dict):
+        return None, "request body must be a JSON object"
+    try:
+        return model.model_validate(body), None
+    except ValidationError as e:
+        first = e.errors()[0] if e.errors() else {}
+        where = ".".join(str(p) for p in first.get("loc", ()))
+        return None, f"malformed request: {where}: {first.get('msg', str(e))}"
 
 
 def _entity_to_response(entity: dict) -> EntityResponse:
@@ -344,9 +377,19 @@ class EntityRegistryEndpoint:
                     created_by=request.created_by, notes=request.notes,
                 )
                 return IdentifierEnvelope(status=OperationStatus.CREATED, identifier=IdentifierResponse(**ident))
+            except IdentifierAlreadyHeld as e:
+                # G2: this entity already holds the value; nothing was written.
+                return IdentifierEnvelope(status=OperationStatus.ALREADY_EXISTS, message=str(e),
+                                          identifier=IdentifierResponse(**e.identifier),
+                                          holder_entity_id=e.holder)
             except IdentifierClaimed as e:
+                # G3: another entity holds a declared-unique value.
                 return IdentifierEnvelope(status=OperationStatus.ALREADY_EXISTS,
-                                          message=str(e), identifier=None)
+                                          message=str(e), identifier=None,
+                                          holder_entity_id=e.holder)
+            except IdentifierStoreFailed as e:
+                return IdentifierEnvelope(status=OperationStatus.STORE_FAILED, message=str(e),
+                                          identifier=None)
             except ValueError as e:
                 return IdentifierEnvelope(status=OperationStatus.INVALID_REQUEST, message=str(e), identifier=None)
 
@@ -384,6 +427,82 @@ class EntityRegistryEndpoint:
                                             message=f"No entity found for {namespace}:{value}", entities=[])
             return EntityLookupResponse(status=OperationStatus.FOUND,
                                         entities=[_entity_to_response(e) for e in entities])
+
+        # -- Batch identifier operations (R1, R2, R4) and capabilities (G12) --
+
+        @self.router.post("/identifiers/lookup-batch", response_model=IdentifierLookupBatchResponse,
+                          tags=["Entity Registry"])
+        async def lookup_identifiers_batch_route(
+            body: Any = Body(..., description="IdentifierLookupBatchRequest"),
+            current_user: Dict = Depends(auth),
+        ):
+            req, err = _parse_body(IdentifierLookupBatchRequest, body)
+            if err:
+                return IdentifierLookupBatchResponse(status=OperationStatus.INVALID_REQUEST,
+                                                     message=err, complete=False)
+            try:
+                result = await self.registry.lookup_identifiers_batch(
+                    [(p.namespace, p.value) for p in req.pairs],
+                    include_identifiers=req.include_identifiers,
+                    include_counts=req.include_counts,
+                    max_entities_per_pair=req.max_entities_per_pair,
+                    max_identifiers_per_entity=req.max_identifiers_per_entity,
+                    resolve_merged=req.resolve_merged,
+                )
+            except BatchQueryFailed as e:
+                self.logger.warning("lookup-batch read failed: %s", e)
+                return IdentifierLookupBatchResponse(status=OperationStatus.QUERY_FAILED,
+                                                     message=str(e), complete=False)
+            except ValueError as e:
+                return IdentifierLookupBatchResponse(status=OperationStatus.INVALID_REQUEST,
+                                                     message=str(e), complete=False)
+            return IdentifierLookupBatchResponse(**result)
+
+        @self.router.post("/identifiers/count-batch", response_model=IdentifierCountBatchResponse,
+                          tags=["Entity Registry"])
+        async def count_identifiers_batch_route(
+            body: Any = Body(..., description="IdentifierCountBatchRequest"),
+            current_user: Dict = Depends(auth),
+        ):
+            req, err = _parse_body(IdentifierCountBatchRequest, body)
+            if err:
+                return IdentifierCountBatchResponse(status=OperationStatus.INVALID_REQUEST, message=err)
+            try:
+                result = await self.registry.count_identifiers_batch(req.entity_ids, req.namespaces)
+            except BatchQueryFailed as e:
+                self.logger.warning("count-batch read failed: %s", e)
+                return IdentifierCountBatchResponse(status=OperationStatus.QUERY_FAILED, message=str(e))
+            except ValueError as e:
+                return IdentifierCountBatchResponse(status=OperationStatus.INVALID_REQUEST, message=str(e))
+            return IdentifierCountBatchResponse(**result)
+
+        @self.router.post("/identifiers/add-batch", response_model=IdentifierAddBatchResponse,
+                          tags=["Entity Registry"])
+        async def add_identifiers_batch_route(
+            body: Any = Body(..., description="IdentifierAddBatchRequest"),
+            current_user: Dict = Depends(auth),
+        ):
+            # Items are validated one by one by the registry, so a bad item is that
+            # item's `invalid_request`, not the whole request's. Only the request's
+            # own shape (a JSON object with an `items` list) is checked here.
+            items = body.get("items") if isinstance(body, dict) else None
+            if not isinstance(items, list) or any(not isinstance(i, dict) for i in items):
+                return IdentifierAddBatchResponse(
+                    status=OperationStatus.INVALID_REQUEST,
+                    message="request body must be {\"items\": [ {...}, ... ]}")
+            try:
+                result = await self.registry.add_identifiers_batch(items)
+            except ValueError as e:
+                return IdentifierAddBatchResponse(status=OperationStatus.INVALID_REQUEST, message=str(e))
+            return IdentifierAddBatchResponse(**result)
+
+        @self.router.get("/capabilities", response_model=RegistryCapabilitiesResponse,
+                         tags=["Entity Registry"])
+        async def capabilities_route(current_user: Dict = Depends(auth)):
+            from ..build_info import detect_version
+            return RegistryCapabilitiesResponse(
+                features=list(REGISTRY_FEATURES), limits=dict(BATCH_LIMITS),
+                server_version=detect_version() or None)
 
         # -- Aliases --
 

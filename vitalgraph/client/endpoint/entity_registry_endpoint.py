@@ -65,7 +65,14 @@ from ...model.entity_registry_model import (
     SimilarEntityResponse,
     EntitySearchResponse,
     LocationSearchResponse,
+    IdentifierAddBatchItem,
+    IdentifierAddBatchResponse,
+    IdentifierCountBatchResponse,
+    IdentifierLookupBatchResponse,
+    IdentifierPair,
+    RegistryCapabilitiesResponse,
 )
+from ..utils.client_utils import VitalGraphClientError
 
 
 logger = logging.getLogger(__name__)
@@ -226,6 +233,128 @@ class EntityRegistryClientEndpoint(BaseEndpoint):
             params={"namespace": namespace, "value": value},
         )
         return resp
+
+    # ------------------------------------------------------------------
+    # Batch identifier operations (R1, R2, R4) and capabilities (G12)
+    # ------------------------------------------------------------------
+
+    async def lookup_by_identifiers(
+        self,
+        pairs: List[Any],
+        include_identifiers: Optional[List[str]] = None,
+        include_counts: Optional[List[str]] = None,
+        max_entities_per_pair: Optional[int] = None,
+        max_identifiers_per_entity: Optional[int] = None,
+        resolve_merged: bool = False,
+    ) -> IdentifierLookupBatchResponse:
+        """Who holds each (namespace, value) pair, in one call (`/identifiers/lookup-batch`).
+
+        `pairs`: IdentifierPair objects, dicts with namespace/value, or (namespace, value)
+        tuples. One response may answer only a prefix of the pairs (`complete` false, the
+        rest in `unanswered`); `lookup_by_identifiers_all` resubmits until done.
+        `status` is found / empty, or invalid_request (fix the request) / query_failed
+        (retry).
+        """
+        self._check_connection()
+        body: Dict[str, Any] = {"pairs": [self._pair_dict(p) for p in pairs],
+                                "resolve_merged": bool(resolve_merged)}
+        if include_identifiers is not None:
+            body["include_identifiers"] = list(include_identifiers)
+        if include_counts is not None:
+            body["include_counts"] = list(include_counts)
+        if max_entities_per_pair is not None:
+            body["max_entities_per_pair"] = max_entities_per_pair
+        if max_identifiers_per_entity is not None:
+            body["max_identifiers_per_entity"] = max_identifiers_per_entity
+        return await self._make_typed_request(
+            "POST", self._url("/identifiers/lookup-batch"), IdentifierLookupBatchResponse,
+            json=body, idempotent=True,
+        )
+
+    async def lookup_by_identifiers_all(self, pairs: List[Any], **options) -> IdentifierLookupBatchResponse:
+        """`lookup_by_identifiers`, resubmitting `unanswered` until every pair is answered.
+
+        Merges the responses into one (`complete` true). Stops and returns the failing
+        response as-is if a call fails (invalid_request / query_failed). The server guarantees the first
+        pair of every request fits, so each round makes progress.
+        """
+        merged = IdentifierLookupBatchResponse(status="empty", complete=True)
+        remaining = list(pairs)
+        while remaining:
+            resp = await self.lookup_by_identifiers(remaining, **options)
+            if resp.status not in ("found", "empty"):
+                return resp
+            merged.matches.extend(resp.matches)
+            for eid, ent in resp.entities.items():
+                merged.entities.setdefault(eid, ent)
+            merged.not_found.extend(resp.not_found)
+            merged.capped.extend(resp.capped)
+            if resp.status == "found":
+                merged.status = resp.status
+            if resp.complete or not resp.unanswered:
+                break
+            if len(resp.unanswered) >= len(remaining):     # no progress: never loop
+                merged.complete = False
+                merged.unanswered = list(resp.unanswered)
+                break
+            remaining = [(p.namespace, p.value) for p in resp.unanswered]
+        return merged
+
+    @staticmethod
+    def _pair_dict(p: Any) -> Dict[str, str]:
+        if isinstance(p, IdentifierPair):
+            return {"namespace": p.namespace, "value": p.value}
+        if isinstance(p, dict):
+            return {"namespace": p["namespace"], "value": p["value"]}
+        namespace, value = p
+        return {"namespace": namespace, "value": value}
+
+    async def count_identifiers(self, entity_ids: List[str],
+                                namespaces: List[str]) -> IdentifierCountBatchResponse:
+        """Distinct active values per namespace for each entity (`/identifiers/count-batch`).
+
+        Ids with no entity are in `unknown_ids`, deleted entities in `deleted_ids`.
+        """
+        self._check_connection()
+        return await self._make_typed_request(
+            "POST", self._url("/identifiers/count-batch"), IdentifierCountBatchResponse,
+            json={"entity_ids": list(entity_ids), "namespaces": list(namespaces)},
+            idempotent=True,
+        )
+
+    async def add_identifiers(self, items: List[Any]) -> IdentifierAddBatchResponse:
+        """Many idempotent identifier adds in one call (`/identifiers/add-batch`).
+
+        Each item is independent (its own transaction); `results` is in request order.
+        Item status: created / already_exists / invalid_request (don't retry) /
+        store_failed (retry). `results` is None when the request itself was rejected.
+        Safe to replay: a repeat answers `already_exists` for what the first one added.
+        """
+        self._check_connection()
+        body = {"items": [i.model_dump(exclude_none=True) if isinstance(i, IdentifierAddBatchItem)
+                          else dict(i) for i in items]}
+        return await self._make_typed_request(
+            "POST", self._url("/identifiers/add-batch"), IdentifierAddBatchResponse,
+            json=body, idempotent=True,
+        )
+
+    async def get_capabilities(self) -> RegistryCapabilitiesResponse:
+        """The registry contract features this server implements, its limits and version.
+
+        A server older than this API answers 404; that is returned as status
+        `not_found` with no features, meaning "none of these".
+        """
+        self._check_connection()
+        try:
+            return await self._make_typed_request(
+                "GET", self._url("/capabilities"), RegistryCapabilitiesResponse, idempotent=True,
+            )
+        except VitalGraphClientError as e:
+            if getattr(e, "status_code", None) == 404:
+                return RegistryCapabilitiesResponse(
+                    status="not_found", features=[],
+                    message="server predates /api/registry/capabilities")
+            raise
 
     # ------------------------------------------------------------------
     # Aliases

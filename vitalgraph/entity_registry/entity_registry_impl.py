@@ -32,8 +32,9 @@ from .placeholder_names import resolve_placeholder_flag
 from .entity_fuzzy_pg import EntityFuzzyIndexPG
 from .entity_fuzzy_ops import FuzzyMixin
 from .entity_identifier_ops import (
-    IdentifierClaimed, IdentifierMixin, IdentifierNotDeclared, holder_of,
-    is_declared_violation)
+    IdentifierClaimed, IdentifierMixin, IdentifierNotDeclared, dedupe_identifier_inputs,
+    holder_of, is_declared_violation)
+from .entity_identifier_batch_ops import IdentifierBatchMixin
 from .entity_location_ops import LocationMixin
 from .entity_metadata_ops import MetadataMixin
 from .entity_registry_id import generate_entity_id, entity_id_to_uri, uri_to_entity_id
@@ -62,6 +63,7 @@ def _validate_entity_status(status: Optional[str]) -> None:
 class EntityRegistryImpl(
     ChangeLogMixin,
     IdentifierMixin,
+    IdentifierBatchMixin,
     AliasMixin,
     CategoryMixin,
     LocationMixin,
@@ -341,9 +343,12 @@ class EntityRegistryImpl(
             for alias_data in aliases:
                 await self._insert_alias(conn, entity_id, **alias_data)
 
-        # Create initial identifiers
+        # Create initial identifiers. A value listed twice in the request becomes
+        # one row (first occurrence wins, `is_primary` if any had it): the new
+        # entity holds nothing else, so this is the only same-entity duplicate
+        # possible, with or without the per-entity index.
         if identifiers:
-            for ident_data in identifiers:
+            for ident_data in dedupe_identifier_inputs(identifiers):
                 await self._insert_identifier(conn, entity_id, **ident_data)
 
         # Create initial locations
@@ -528,6 +533,92 @@ class EntityRegistryImpl(
             entity['relationships'] = [dict(r) for r in rel_rows]
 
             return entity
+
+    @with_db_retry()
+    async def get_entities(self, entity_ids: List[str]) -> List[Dict[str, Any]]:
+        """`get_entity` for many ids: the same dicts, in the given order, missing ids skipped.
+
+        Each of `get_entity`'s sub-queries runs once with `= ANY($1)` and is grouped
+        here, so the cost is fixed in the number of ids (R5), not one round of
+        queries per entity.
+        """
+        ids = list(dict.fromkeys(entity_ids))
+        if not ids:
+            return []
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT e.*, et.type_key, et.type_label "
+                "FROM entity e JOIN entity_type et ON e.entity_type_id = et.type_id "
+                "WHERE e.entity_id = ANY($1::varchar[])", ids)
+            by_id: Dict[str, Dict[str, Any]] = {}
+            for row in rows:
+                entity = dict(row)
+                entity['entity_uri'] = entity_id_to_uri(entity['entity_id'])
+                md = entity.get('metadata')
+                if isinstance(md, str):
+                    entity['metadata'] = json.loads(md)
+                elif md is None:
+                    entity['metadata'] = {}
+                entity['identifiers'] = []
+                entity['aliases'] = []
+                entity['locations'] = []
+                entity['relationships'] = []
+                by_id[entity['entity_id']] = entity
+            found = list(by_id)
+            if not found:
+                return []
+
+            for r in await conn.fetch(
+                    f"SELECT * FROM entity_identifier WHERE entity_id = ANY($1::varchar[]) "
+                    f"AND status != '{RETRACTED}' "
+                    "ORDER BY entity_id, identifier_namespace, identifier_id", found):
+                by_id[r['entity_id']]['identifiers'].append(dict(r))
+
+            for r in await conn.fetch(
+                    f"SELECT * FROM entity_alias WHERE entity_id = ANY($1::varchar[]) "
+                    f"AND status != '{RETRACTED}' "
+                    "ORDER BY entity_id, alias_type, alias_id", found):
+                by_id[r['entity_id']]['aliases'].append(dict(r))
+
+            loc_rows = await conn.fetch(
+                "SELECT lv.*, lt.type_key AS location_type_key, "
+                "lt.type_label AS location_type_label "
+                "FROM entity_location_view lv "
+                "JOIN entity_location_type lt ON lv.location_type_id = lt.location_type_id "
+                f"WHERE lv.entity_id = ANY($1::varchar[]) AND lv.status = '{ACTIVE}' "
+                "ORDER BY lv.entity_id, lv.is_primary DESC, lv.location_id", found)
+            cats: Dict[int, List[Dict[str, Any]]] = {}
+            if loc_rows:
+                for r in await conn.fetch(
+                        "SELECT lcm.location_id, c.category_key, c.category_label "
+                        "FROM entity_location_category_map lcm "
+                        "JOIN category c ON lcm.category_id = c.category_id "
+                        f"WHERE lcm.location_id = ANY($1::int[]) AND lcm.status = '{ACTIVE}' "
+                        "ORDER BY lcm.location_id, c.category_key",
+                        [lr['location_id'] for lr in loc_rows]):
+                    cats.setdefault(r['location_id'], []).append(
+                        {'category_key': r['category_key'],
+                         'category_label': r['category_label']})
+            for lr in loc_rows:
+                loc = dict(lr)
+                loc['categories'] = cats.get(loc['location_id'], [])
+                by_id[loc['entity_id']]['locations'].append(loc)
+
+            rel_rows = await conn.fetch(
+                "SELECT rv.*, rt.type_key AS relationship_type_key, "
+                "rt.type_label AS relationship_type_label, rt.inverse_key "
+                "FROM entity_relationship_view rv "
+                "JOIN relationship_type rt ON rv.relationship_type_id = rt.relationship_type_id "
+                "WHERE (rv.entity_source = ANY($1::varchar[]) "
+                "OR rv.entity_destination = ANY($1::varchar[])) "
+                "AND rv.is_current = TRUE "
+                "ORDER BY rv.relationship_id", found)
+            for r in rel_rows:
+                for eid in {r['entity_source'], r['entity_destination']}:
+                    if eid in by_id:
+                        by_id[eid]['relationships'].append(dict(r))
+
+        return [by_id[i] for i in ids if i in by_id]
 
     @with_db_retry()
     async def get_entity_by_uri(self, uri: str) -> Optional[Dict[str, Any]]:
