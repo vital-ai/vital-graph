@@ -43,6 +43,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(_PROJECT_ROOT) / '.env')
 
 from vitalgraph.entity_registry.entity_registry_id import is_valid_entity_id
+from vitalgraph.entity_registry.entity_identifier_ops import dedupe_identifier_inputs
 
 
 # ===================================================================
@@ -499,8 +500,12 @@ async def insert_entities(
                             alias.get('notes'),
                         )
 
-                    # Identifiers
-                    for ident in obj.get('identifiers', []):
+                    # Identifiers, one per (namespace, value): a record listing a
+                    # value twice would otherwise give the new entity two active
+                    # rows, or, once the per-entity unique index exists, abort
+                    # this whole batch's transaction on the second.
+                    for ident in dedupe_identifier_inputs(
+                            obj.get('identifiers', []), 'namespace', 'value'):
                         # With the entity's TYPE, as `_insert_identifier` does
                         # (`issues/227`): a row without it sits outside every
                         # declared-unique index and escapes the declaration.
