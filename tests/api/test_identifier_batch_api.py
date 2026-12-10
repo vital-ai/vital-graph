@@ -132,8 +132,14 @@ async def test_lookup_batch_agrees_with_single_lookup(vg_client):
     assert [m.entity_id for m in r.matches if m.namespace == "BATCH_A"] == \
         [e.entity_id for e in single.entities] == sorted([a, b])
     assert [(p.namespace, p.value) for p in r.not_found] == [("BATCH_B", "missing")]
-    assert r.entities[a]["type_key"] == "person" and r.entities[a]["counts"] == {"BATCH_A": 1}
-    assert [i["identifier_namespace"] for i in r.entities[b]["identifiers"]] == ["BATCH_B"]
+    assert r.entities[a].type_key == "person" and r.entities[a].counts == {"BATCH_A": 1}
+    assert [i.identifier_namespace for i in r.entities[b].identifiers] == ["BATCH_B"]
+    assert r.entities[a].resolution is None, "not requested"
+
+    # Over the wire, an entity carries only what was asked for.
+    code, raw = await _post(vg_client, "/identifiers/lookup-batch",
+                            {"pairs": [{"namespace": "BATCH_A", "value": v}]})
+    assert code == 200 and set(raw["entities"][a]) == {"type_key", "entity_status"}
 
     empty = await reg.lookup_by_identifiers([("BATCH_A", f"none_{_uid()}")])
     assert empty.status == "empty" and empty.complete is True

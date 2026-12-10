@@ -561,19 +561,75 @@ async def test_count_batch_separates_unknown_and_deleted(registry, pool):
     assert only_bad['status'] == 'empty'
 
 
-async def test_limits_are_value_errors(registry):
-    with pytest.raises(ValueError):
+async def test_limits_are_request_errors_and_other_value_errors_are_not(registry, monkeypatch):
+    from vitalgraph.entity_registry.entity_identifier_batch_ops import BatchRequestInvalid
+    assert not issubclass(BatchRequestInvalid, ValueError)
+    with pytest.raises(BatchRequestInvalid):
         await registry.lookup_identifiers_batch([("A", str(i)) for i in range(1001)])
-    with pytest.raises(ValueError):
+    with pytest.raises(BatchRequestInvalid):
         await registry.lookup_identifiers_batch([("A", "1")], include_counts=[f"N{i}" for i in range(11)])
-    with pytest.raises(ValueError):
+    with pytest.raises(BatchRequestInvalid):
         await registry.lookup_identifiers_batch([("A", "1")], max_entities_per_pair=101)
-    with pytest.raises(ValueError):
+    with pytest.raises(BatchRequestInvalid):
         await registry.lookup_identifiers_batch([("A", "1")], max_identifiers_per_entity=101)
-    with pytest.raises(ValueError):
+    with pytest.raises(BatchRequestInvalid):
         await registry.count_identifiers_batch([f"e{i}" for i in range(1001)], ["A"])
-    with pytest.raises(ValueError):
+    with pytest.raises(BatchRequestInvalid):
         await registry.add_identifiers_batch([{}] * 501)
+
+    # A ValueError from inside the server is a server error, not the caller's fault.
+    async def bug(*a, **k):
+        raise ValueError("internal bug")
+    monkeypatch.setattr(registry, "_lookup_batch", bug)
+    with pytest.raises(ValueError, match="internal bug"):
+        await registry.lookup_identifiers_batch([("A", "1")])
+    monkeypatch.setattr(registry, "_add_identifier_on", bug)
+    with pytest.raises(ValueError, match="internal bug"):
+        await registry.add_identifiers_batch(
+            [{"entity_id": "e_x", "identifier_namespace": "A", "identifier_value": "1"}])
+
+
+async def test_add_batch_database_outage_is_store_failed(registry, monkeypatch):
+    import vitalgraph.entity_registry.entity_identifier_batch_ops as batch
+
+    async def down(conn):
+        raise ConnectionResetError("connection reset by peer")
+    monkeypatch.setattr(batch, "per_entity_index_valid", down)
+    r = await registry.add_identifiers_batch([
+        {"entity_id": "e_a", "identifier_namespace": "A", "identifier_value": "1"},
+        {"entity_id": 7, "identifier_namespace": "A", "identifier_value": "2"}])
+    assert r['status'] == 'store_failed'
+    assert [x['status'] for x in r['results']] == ['store_failed', 'store_failed']
+    assert r['results'][1]['entity_id'] is None, "a non-string field is not echoed"
+
+    class _Down:                     # pool.acquire() that cannot connect
+        async def __aenter__(self):
+            raise ConnectionRefusedError("database is down")
+
+        async def __aexit__(self, *a):
+            return False
+    class _DownPool:
+        def acquire(self):
+            return _Down()
+    monkeypatch.setattr(registry, "pool", _DownPool())
+    r = await registry.add_identifiers_batch(
+        [{"entity_id": "e_a", "identifier_namespace": "A", "identifier_value": "1"}])
+    assert r['status'] == 'store_failed' and r['results'][0]['status'] == 'store_failed'
+
+
+async def test_lookup_reads_one_snapshot(registry, monkeypatch, pool):
+    """R1's statements share one read-only REPEATABLE READ transaction."""
+    seen = {}
+    real = registry._classify_merge_chains
+
+    async def spy(conn, seeds):
+        seen['iso'] = await conn.fetchval("SHOW transaction_isolation")
+        seen['ro'] = await conn.fetchval("SHOW transaction_read_only")
+        return await real(conn, seeds)
+
+    monkeypatch.setattr(registry, "_classify_merge_chains", spy)
+    await registry.lookup_identifiers_batch([("A", "1")], resolve_merged=True)
+    assert seen == {'iso': 'repeatable read', 'ro': 'on'}
 
 
 async def test_a_cancelled_read_is_query_failed(registry, pool):

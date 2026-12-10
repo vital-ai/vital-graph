@@ -5,7 +5,7 @@ Pydantic request/response models for the Entity Registry REST API.
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer
 
 from .result_status import ResultStatus, OperationStatus
 
@@ -879,22 +879,42 @@ class IdentifierBatchMatch(BaseModel):
     entity_id: str
 
 
+class BatchEntity(BaseModel):
+    """One entity in an R1 response. Only `type_key` and `entity_status` are always
+    present; every other field appears ONLY when the request asked for it, and is
+    left out of the JSON otherwise (unset, not null)."""
+    type_key: Optional[str] = None
+    entity_status: Optional[str] = None
+    resolution: Optional[str] = Field(
+        default=None, description="resolve_merged, merged entities only: resolved / ambiguous / "
+                                  "cycle / depth_limit / deleted")
+    canonical_entity_id: Optional[str] = Field(
+        default=None, description="resolve_merged, merged entities only: set only when `resolved`")
+    via_merge: Optional[bool] = Field(
+        default=None, description="true for a canonical entity that matched no pair itself")
+    identifiers: Optional[List[IdentifierResponse]] = Field(
+        default=None, description="include_identifiers: active identifiers in those namespaces")
+    identifiers_truncated: Optional[bool] = None
+    counts: Optional[Dict[str, int]] = Field(
+        default=None, description="include_counts: distinct active values per namespace")
+
+
 class IdentifierLookupBatchResponse(ResultStatus):
     """R1. `status` is found / empty / invalid_request / query_failed; completeness is
-    `complete` + `unanswered`, never a status.
-
-    `entities` maps entity_id to a dict with `type_key` and `entity_status`, plus,
-    only when requested: `resolution` and `canonical_entity_id` (merged entities,
-    with resolve_merged), `via_merge` (a canonical entity that matched no pair),
-    `identifiers` and `identifiers_truncated`, `counts`.
-    """
+    `complete` + `unanswered`, never a status. `entities` maps entity_id to a
+    BatchEntity, serialized with only the fields that were set."""
     status: OperationStatus = OperationStatus.FOUND
     complete: bool = True
     matches: List[IdentifierBatchMatch] = Field(default_factory=list)
-    entities: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
+    entities: Dict[str, BatchEntity] = Field(default_factory=dict)
     not_found: List[IdentifierPair] = Field(default_factory=list)
     capped: List[IdentifierPair] = Field(default_factory=list)
     unanswered: List[IdentifierPair] = Field(default_factory=list)
+
+    @field_serializer("entities")
+    def _entities_only_set_fields(self, entities, info):
+        mode = "json" if info.mode_is_json() else "python"
+        return {eid: e.model_dump(exclude_unset=True, mode=mode) for eid, e in entities.items()}
 
 
 class IdentifierCountBatchRequest(BaseModel):
