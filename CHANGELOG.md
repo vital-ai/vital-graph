@@ -2,6 +2,157 @@
 
 Notable changes per release. Dates are the release date, not the first commit.
 
+## 0.0.50 — 2026-12-10
+
+92 commits since 0.0.49. New in the entity registry: **batch identifier
+endpoints and an idempotent identifier add**, so a client reconciling many
+external records makes one call per batch instead of two or three per record.
+The rest is SPARQL performance and correctness (`293`, `333`, `334`, `340`,
+`341`), space create/delete across instances (`342`, `348`), maintenance-job
+scheduling (`343`, `344`, `349`, `353`–`356`), FTS for Chinese/Japanese text,
+and deployment pins. The TypeScript client is unchanged.
+
+### Per install
+
+Run as the role that owns the tables (`vitalgraph_user` on production).
+
+**Before deploying the server:**
+
+1. `scripts/install_sql_functions.py --apply` — new SQL functions for the `cjk`
+   FTS language and its ranking. Until it runs the server refuses a `cjk` index
+   and names the script; existing `cjk` indexes keep `ts_rank_cd` (`333`).
+
+**After deploying the server:**
+
+2. `scripts/migrate_edge_endpoint_covering.py` — covering indexes on the edge
+   endpoints, built `CONCURRENTLY`; idempotent, skips a partitioned edge table
+   (`293`).
+3. `scripts/migrate_edge_types_maintained.py --all --apply` — marks every
+   existing space's edge types as maintained and sets the database-wide flag
+   (exit 1 if any space could not be marked: re-run). Until then spaces keep
+   the slower quad checks. **To roll back, run `--disable` BEFORE the rollback
+   starts**, while only new tasks serve (`293`).
+4. `apps/entity_registry/per_entity_unique_identifiers.py --report`, then
+   `--apply` (production: `--db PREFIX --ssl require`). Retracts duplicate
+   active identifier rows (an entity holding the same value twice), keeping the
+   `is_primary` row else the lowest id, each with a change-log row naming the
+   kept one, then builds `ux_identifier_entity_ns_value_active` `CONCURRENTLY`.
+   Sets its own `statement_timeout` / `lock_timeout` (`--statement-timeout`,
+   `--lock-timeout`, default 0 / 30min); reports the blocking session on a lock
+   timeout; a re-run repairs an invalid index. **Only after this release is
+   serving.** Not required for correctness (adds are idempotent without it).
+5. Optional, read only: `apps/entity_registry/check_same_as.py` lists entities
+   with more than one active outgoing same-as link (resolution is undefined for
+   them) and same-as links recording an acquisition, with the API calls to
+   move each to an `acquired_by` relationship.
+6. The new `acquired_by` / `acquirer_of` relationship types are seeded by
+   `apps/entity_registry/migrate.py --create-only`; or add them through the
+   relationship-type metadata API.
+
+### Added — entity registry (server and Python client)
+
+- **`POST /api/registry/identifiers/lookup-batch`**: who holds each
+  `(namespace, value)` pair, up to 1,000 pairs. Optional per entity: its active
+  identifiers in given namespaces (`include_identifiers`) and distinct-value
+  counts (`include_counts`); with `resolve_merged`, each merged entity's
+  same-as chain is classified (`resolved` / `ambiguous` / `cycle` /
+  `depth_limit` / `deleted`) and `canonical_entity_id` is set only when
+  `resolved`. Holders per pair are capped (`max_entities_per_pair`, default 20,
+  max 100; live entities kept first) and each response is bounded (5,000
+  matches, 20,000 identifiers): a response answers a prefix of the pairs and
+  lists the rest in `unanswered` with `complete: false`; the first pair always
+  fits.
+- **`POST /api/registry/identifiers/count-batch`**: distinct active values per
+  namespace for up to 1,000 entity ids; unknown and deleted ids reported apart.
+- **`POST /api/registry/identifiers/add-batch`**: up to 500 independent adds,
+  one transaction each, per-item status in request order.
+- **`GET /api/registry/capabilities`**: the registry features this server
+  implements, its limits and its version. A server older than this answers 404.
+- Python client: `lookup_by_identifiers`, `lookup_by_identifiers_all`
+  (resubmits `unanswered` until done), `count_identifiers`, `add_identifiers`,
+  `get_capabilities`; `IdentifierEnvelope.holder_entity_id`; typed
+  `BatchEntity`.
+- Statuses: malformed or over-limit requests are `invalid_request` in a 200
+  body; a read the database fails is `query_failed`, a write `store_failed`
+  (retryable), never an empty-looking success.
+- FTS: a **`cjk` index language** for Chinese and Japanese text, ranked by
+  rarity-weighted coverage; FTS language changes are validated, including in
+  dry runs (`333`).
+- Maintenance: the cycle log line carries per-step and per-space timings
+  (`353`).
+
+### Changed — behaviour a caller will see
+
+- **Adding an identifier the entity already holds returns `already_exists`**
+  with the existing identifier and `holder_entity_id`, instead of `created`
+  and a second row. A client counting `created` sees fewer. A declared-unique
+  value held by another entity is still `already_exists`, now with
+  `identifier: null` and that entity as `holder_entity_id`.
+- **`create_entity` and the JSONL import write a value listed twice once.**
+- **`/identifiers/lookup` returns holders in `entity_id` order**, previously
+  undefined. The order carries no meaning: pick a holder by `type_key` /
+  `status`, not by position. It now loads the entities in one batch.
+- `acquired_by` is no longer documented as a same-as relationship type: an
+  acquisition is a relationship (`acquired_by` / `acquirer_of`), not identity.
+  Same-as create behaviour is unchanged.
+- An identifier namespace over 255 characters or value over 500 is refused as
+  `invalid_request` instead of failing in the database.
+
+### Fixed — SPARQL
+
+- Under `FROM` / `FROM NAMED` a pattern keeps every matching triple, not only
+  the first (`334`).
+- A `vg:` search inside `GRAPH <g>` reads `g`'s side-table rows (`333`).
+- `VALUES` numbers compute, `xsd:integer` of a number truncates, and a cast of
+  a string constant no longer fails the query (`340`, `341`).
+- Edge-type marks are read only after the migration has run, so a mixed
+  rollout or rollback can't return wrong rows (`293`); hop-wise SQL is the same
+  in every process.
+- Fuzzy: `ORDER BY` a fuzzy score works; any mapping type can be populated;
+  the index is the union of enabled mappings (`337`–`339`).
+- Type agreement rescans a space only after it has been quiet for 30 minutes,
+  and its edge scan uses a hash join instead of millions of index probes
+  (`344`, `354`, `355`).
+
+### Fixed — spaces, KG, documents, storage
+
+- A space created on one instance is usable on every other at once; one create
+  per id per process; a create that fails partway drops the tables it built;
+  a lost create can't delete the winner's rows (`348`).
+- A failed space delete is reported as failed and leaves the space whole
+  (`342`).
+- KG entity create re-checks and writes under the entity lock: two concurrent
+  creates no longer both succeed (`336`).
+- Segmentation: one vectorization completer per space; stale `vectorizing`
+  jobs are swept; a dropped graph takes its job rows (`335`).
+- Vector: filtered top-k searches return the k nearest matching rows.
+- S3 without configured keys signs with AWS's own credentials (environment,
+  then the instance or task role) instead of anonymously.
+
+### Performance
+
+- SPARQL (`293`, `333`): exact sorted-driver pages for a value order; chain
+  ends sized and driven by their value filters; hop-wise type checks as hashed
+  sets with edge types read off a maintained column; `ORDER BY … LIMIT`
+  resolves projected text for the page only; a `vg:` search score is computed
+  once per row.
+- Prewarm fills its cap by measured access per byte (`346`).
+- Conversions run off the event loop; embeddings in batches of 64.
+- Maintenance: write-gated diagnostic probes wait a minimum interval per space
+  (`349`); the slot-sort shortfall probe runs only when the space changed
+  (`343`); the edge drift probe runs under the maintenance budget, with its
+  report-only anti-joins on their own 6 h gate (`356`).
+
+### Database and deployment
+
+- Session settings are `SET` after connecting, so they survive a PgBouncer
+  pooler, and ride the pool's reset round trip. **Requires asyncpg >= 0.30.**
+- PostGIS pinned to 3.7.0 on PostgreSQL 18.4 in the test, planner and CNPG
+  images; pins survive PGDG moving on (`347`).
+- CI builds the server and sidecar images for linux/arm64 on a release tag.
+- Dependencies: `vital-ai-vitalsigns >= 0.1.57`, `asyncpg >= 0.30.0`;
+  `alembic` dropped (unused).
+
 ## 0.0.49 — 2026-11-01
 
 174 commits since 0.0.48. Stored text with a literal backslash before `n` or `r`
