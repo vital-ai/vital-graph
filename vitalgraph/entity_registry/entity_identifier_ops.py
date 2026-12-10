@@ -34,16 +34,23 @@ MAX_VALUE_LEN = 500
 _ADD_LOCK_SEED = 0x7265674944          # "regID"
 
 
+class IdentifierInputInvalid(ValueError):
+    """An identifier write the caller must fix: bad namespace / value, unknown or deleted
+    entity. A `ValueError` subclass so existing callers keep catching it; batch code
+    catches THIS, so an unrelated internal ValueError is never reported as the
+    caller's fault."""
+
+
 def validate_identifier_input(namespace: Optional[str], value: Optional[str]) -> None:
     """Reject an identifier the table can't hold, as a ValueError (`invalid_request`)."""
     if not namespace or not str(namespace).strip():
-        raise ValueError("identifier_namespace is required")
+        raise IdentifierInputInvalid("identifier_namespace is required")
     if value is None or str(value) == "":
-        raise ValueError("identifier_value is required")
+        raise IdentifierInputInvalid("identifier_value is required")
     if len(namespace) > MAX_NAMESPACE_LEN:
-        raise ValueError(f"identifier_namespace is longer than {MAX_NAMESPACE_LEN} characters")
+        raise IdentifierInputInvalid(f"identifier_namespace is longer than {MAX_NAMESPACE_LEN} characters")
     if len(value) > MAX_VALUE_LEN:
-        raise ValueError(f"identifier_value is longer than {MAX_VALUE_LEN} characters")
+        raise IdentifierInputInvalid(f"identifier_value is longer than {MAX_VALUE_LEN} characters")
 
 
 def dedupe_identifier_inputs(identifiers, ns_key: str = 'identifier_namespace',
@@ -295,9 +302,9 @@ class IdentifierMixin:
                 ent = await conn.fetchrow(
                     "SELECT entity_type_id, status FROM entity WHERE entity_id = $1", entity_id)
                 if ent is None:
-                    raise ValueError(f"Entity not found: {entity_id}")
+                    raise IdentifierInputInvalid(f"Entity not found: {entity_id}")
                 if reject_deleted and ent['status'] == DELETED:
-                    raise ValueError(f"Entity is deleted: {entity_id}")
+                    raise IdentifierInputInvalid(f"Entity is deleted: {entity_id}")
                 type_id = ent['entity_type_id']
                 if index_valid:
                     row = await self._insert_identifier_row(

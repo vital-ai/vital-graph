@@ -5,8 +5,11 @@ Provides CRUD operations for entities, aliases, identifiers,
 same-as mappings, entity types, and change logs.
 """
 
+import asyncio
 import json
 import logging
+
+import asyncpg
 from typing import Any, Dict, List, Optional, Union
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
@@ -95,8 +98,10 @@ from ..model.entity_registry_model import (
 from ..entity_registry.entity_registry_id import entity_id_to_uri
 from ..entity_registry.entity_identifier_ops import (
     IdentifierAlreadyHeld, IdentifierClaimed, IdentifierStoreFailed)
-from ..entity_registry.entity_identifier_batch_ops import BatchQueryFailed, LIMITS as BATCH_LIMITS
+from ..entity_registry.entity_identifier_batch_ops import (
+    BatchQueryFailed, BatchRequestInvalid, LIMITS as BATCH_LIMITS)
 from ..entity_registry.entity_registry_search import EntityRegistrySearch
+from ..utils.db_retry import DatabaseUnavailableError
 
 
 logger = logging.getLogger(__name__)
@@ -390,6 +395,12 @@ class EntityRegistryEndpoint:
             except IdentifierStoreFailed as e:
                 return IdentifierEnvelope(status=OperationStatus.STORE_FAILED, message=str(e),
                                           identifier=None)
+            except (asyncpg.PostgresError, asyncpg.InterfaceError, OSError,
+                    asyncio.TimeoutError, DatabaseUnavailableError) as e:
+                # A write the database could not complete: retryable, not a fault (G8a).
+                self.logger.warning("identifier add failed in the database: %s", e)
+                return IdentifierEnvelope(status=OperationStatus.STORE_FAILED,
+                                          message=f"{type(e).__name__}: {e}", identifier=None)
             except ValueError as e:
                 return IdentifierEnvelope(status=OperationStatus.INVALID_REQUEST, message=str(e), identifier=None)
 
@@ -453,7 +464,7 @@ class EntityRegistryEndpoint:
                 self.logger.warning("lookup-batch read failed: %s", e)
                 return IdentifierLookupBatchResponse(status=OperationStatus.QUERY_FAILED,
                                                      message=str(e), complete=False)
-            except ValueError as e:
+            except BatchRequestInvalid as e:
                 return IdentifierLookupBatchResponse(status=OperationStatus.INVALID_REQUEST,
                                                      message=str(e), complete=False)
             return IdentifierLookupBatchResponse(**result)
@@ -472,7 +483,7 @@ class EntityRegistryEndpoint:
             except BatchQueryFailed as e:
                 self.logger.warning("count-batch read failed: %s", e)
                 return IdentifierCountBatchResponse(status=OperationStatus.QUERY_FAILED, message=str(e))
-            except ValueError as e:
+            except BatchRequestInvalid as e:
                 return IdentifierCountBatchResponse(status=OperationStatus.INVALID_REQUEST, message=str(e))
             return IdentifierCountBatchResponse(**result)
 
@@ -492,7 +503,7 @@ class EntityRegistryEndpoint:
                     message="request body must be {\"items\": [ {...}, ... ]}")
             try:
                 result = await self.registry.add_identifiers_batch(items)
-            except ValueError as e:
+            except BatchRequestInvalid as e:
                 return IdentifierAddBatchResponse(status=OperationStatus.INVALID_REQUEST, message=str(e))
             return IdentifierAddBatchResponse(**result)
 

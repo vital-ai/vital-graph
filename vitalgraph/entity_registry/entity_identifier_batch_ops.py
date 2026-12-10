@@ -19,7 +19,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 from .entity_identifier_ops import (
-    IdentifierAlreadyHeld, IdentifierClaimed, IdentifierStoreFailed,
+    IdentifierAlreadyHeld, IdentifierClaimed, IdentifierInputInvalid, IdentifierStoreFailed,
     per_entity_index_valid, validate_identifier_input)
 from .entity_same_as_ops import MAX_RESOLVE_DEPTH
 from .entity_status import ACTIVE, DELETED, MERGED
@@ -59,6 +59,16 @@ DEPTH_LIMIT = "depth_limit"
 DELETED_END = "deleted"
 
 
+class BatchRequestInvalid(Exception):
+    """The batch request itself is outside the published shape or limits (G1).
+
+    Deliberately NOT a ValueError: the handlers report exactly this as
+    `invalid_request` ("fix the request"), and any other error — an internal
+    ValueError included — surfaces as a server error instead of being blamed on
+    the caller.
+    """
+
+
 class BatchQueryFailed(Exception):
     """A batch READ did not complete (timeout, cancellation, lost connection).
 
@@ -79,12 +89,12 @@ def _check_namespaces(name: str, namespaces: Optional[Sequence[str]]) -> List[st
     if namespaces is None:
         return []
     if not isinstance(namespaces, (list, tuple)):
-        raise ValueError(f"{name} must be a list of namespaces")
+        raise BatchRequestInvalid(f"{name} must be a list of namespaces")
     out = list(dict.fromkeys(namespaces))
     if len(out) > _MAX_NS:
-        raise ValueError(f"{name}: at most {_MAX_NS} namespaces, got {len(out)}")
+        raise BatchRequestInvalid(f"{name}: at most {_MAX_NS} namespaces, got {len(out)}")
     if any(not isinstance(n, str) or not n for n in out):
-        raise ValueError(f"{name}: every namespace must be a non-empty string")
+        raise BatchRequestInvalid(f"{name}: every namespace must be a non-empty string")
     return out
 
 
@@ -92,8 +102,13 @@ def _check_bounded_int(name: str, value: Optional[int], default: int, maximum: i
     if value is None:
         return default
     if isinstance(value, bool) or not isinstance(value, int) or value < 1 or value > maximum:
-        raise ValueError(f"{name} must be an integer from 1 to {maximum}, got {value!r}")
+        raise BatchRequestInvalid(f"{name} must be an integer from 1 to {maximum}, got {value!r}")
     return value
+
+
+def _echo(value: Any) -> Optional[str]:
+    """An item field echoed back in its result: strings as given, anything else None."""
+    return value if isinstance(value, str) else None
 
 
 class IdentifierBatchMixin:
@@ -121,16 +136,16 @@ class IdentifierBatchMixin:
     ) -> Dict[str, Any]:
         """Who holds each pair. See the plan's R1 for the response shape.
 
-        Raises ValueError for a request outside the published limits and
+        Raises BatchRequestInvalid for a request outside the published limits and
         BatchQueryFailed when the database read fails.
         """
         if not isinstance(pairs, (list, tuple)) or not pairs:
-            raise ValueError("pairs must be a non-empty list")
+            raise BatchRequestInvalid("pairs must be a non-empty list")
         if len(pairs) > _MAX_PAIRS:
-            raise ValueError(f"at most {_MAX_PAIRS} pairs per request, got {len(pairs)}")
+            raise BatchRequestInvalid(f"at most {_MAX_PAIRS} pairs per request, got {len(pairs)}")
         for ns, value in pairs:
             if not isinstance(ns, str) or not ns or not isinstance(value, str) or value == "":
-                raise ValueError("every pair needs a non-empty namespace and value")
+                raise BatchRequestInvalid("every pair needs a non-empty namespace and value")
         ident_ns = _check_namespaces("include_identifiers", include_identifiers)
         count_ns = _check_namespaces("include_counts", include_counts)
         cap = _check_bounded_int("max_entities_per_pair", max_entities_per_pair,
@@ -153,7 +168,11 @@ class IdentifierBatchMixin:
 
     async def _lookup_batch(self, pairs, ident_ns, include_identifiers_given, count_ns,
                             cap, per_entity, resolve_merged) -> Dict[str, Any]:
-        async with self.pool.acquire() as conn:
+        # One read-only REPEATABLE READ snapshot over every statement below, so an
+        # entity changed meanwhile can't come back half-described (e.g. a match
+        # whose type / status row is gone by step 7).
+        async with self.pool.acquire() as conn, \
+                conn.transaction(isolation='repeatable_read', readonly=True):
             # 2. Matches: one row per holding entity per pair, ranked by status for
             #    the cap, deleted entities and duplicate rows excluded BEFORE the LIMIT.
             rows = await conn.fetch(
@@ -360,17 +379,18 @@ class IdentifierBatchMixin:
                                       namespaces: Sequence[str]) -> Dict[str, Any]:
         """Distinct active values per (entity, namespace); unknown / deleted ids apart."""
         if not isinstance(entity_ids, (list, tuple)) or not entity_ids:
-            raise ValueError("entity_ids must be a non-empty list")
+            raise BatchRequestInvalid("entity_ids must be a non-empty list")
         ids = list(dict.fromkeys(entity_ids))
         if len(ids) > _MAX_IDS:
-            raise ValueError(f"at most {_MAX_IDS} entity ids per request, got {len(ids)}")
+            raise BatchRequestInvalid(f"at most {_MAX_IDS} entity ids per request, got {len(ids)}")
         if any(not isinstance(e, str) or not e for e in ids):
-            raise ValueError("every entity id must be a non-empty string")
+            raise BatchRequestInvalid("every entity id must be a non-empty string")
         ns_list = _check_namespaces("namespaces", namespaces)
         if not ns_list:
-            raise ValueError("namespaces must name at least one namespace")
+            raise BatchRequestInvalid("namespaces must name at least one namespace")
         try:
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire() as conn, \
+                    conn.transaction(isolation='repeatable_read', readonly=True):
                 ents = {r['entity_id']: r['status'] for r in await conn.fetch(
                     "SELECT entity_id, status FROM entity WHERE entity_id = ANY($1::varchar[])",
                     ids)}
@@ -403,17 +423,32 @@ class IdentifierBatchMixin:
     async def add_identifiers_batch(self, items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         """Each item an independent idempotent add, in its own transaction, in order.
 
-        Raises ValueError when the request itself is rejected (no items looked at).
+        Raises BatchRequestInvalid when the request itself is rejected (no item looked
+        at). A database failure before any item could be tried (no connection, the
+        index-state check failing) marks EVERY item `store_failed` (retryable), so the
+        response is a 200 with top-level `store_failed`, never a server error (G8a).
         """
         if not isinstance(items, (list, tuple)) or not items:
-            raise ValueError("items must be a non-empty list")
+            raise BatchRequestInvalid("items must be a non-empty list")
         if len(items) > _MAX_ITEMS:
-            raise ValueError(f"at most {_MAX_ITEMS} items per request, got {len(items)}")
+            raise BatchRequestInvalid(f"at most {_MAX_ITEMS} items per request, got {len(items)}")
         results: List[Dict[str, Any]] = []
-        async with self.pool.acquire() as conn:
-            index_valid = await per_entity_index_valid(conn)
-            for idx, item in enumerate(items):
-                results.append(await self._add_batch_item(conn, idx, item, index_valid))
+        try:
+            async with self.pool.acquire() as conn:
+                try:
+                    index_valid = await per_entity_index_valid(conn)
+                except Exception as e:
+                    if not _read_failure(e):
+                        raise
+                    results = self._all_store_failed(items, e)
+                else:
+                    for idx, item in enumerate(items):
+                        results.append(await self._add_batch_item(conn, idx, item, index_valid))
+        except Exception as e:
+            # No connection at all (or it broke outside an item): nothing was tried.
+            if results or not _read_failure(e):
+                raise
+            results = self._all_store_failed(items, e)
         ok = [r for r in results if r['status'] in ('created', 'already_exists')]
         if len(ok) == len(results):
             status = 'ok'
@@ -425,19 +460,32 @@ class IdentifierBatchMixin:
             status = 'invalid_request'
         return {'status': status, 'results': results}
 
+    @staticmethod
+    def _all_store_failed(items, exc: BaseException) -> List[Dict[str, Any]]:
+        msg = f"database unavailable before any item was tried ({type(exc).__name__}: {exc}); retry"
+        out = []
+        for idx, item in enumerate(items):
+            item = item if isinstance(item, dict) else {}
+            out.append({'index': idx, 'entity_id': _echo(item.get('entity_id')),
+                        'identifier_namespace': _echo(item.get('identifier_namespace')),
+                        'identifier_value': _echo(item.get('identifier_value')),
+                        'status': 'store_failed', 'identifier': None,
+                        'holder_entity_id': None, 'message': msg})
+        return out
+
     async def _add_batch_item(self, conn, idx: int, item: Dict[str, Any],
                               index_valid: bool) -> Dict[str, Any]:
         import asyncpg as _asyncpg
         entity_id = item.get('entity_id')
         ns = item.get('identifier_namespace')
         value = item.get('identifier_value')
-        base = {'index': idx, 'entity_id': entity_id,
-                'identifier_namespace': ns, 'identifier_value': value}
+        base = {'index': idx, 'entity_id': _echo(entity_id),
+                'identifier_namespace': _echo(ns), 'identifier_value': _echo(value)}
         try:
             if not isinstance(entity_id, str) or not entity_id:
-                raise ValueError("entity_id is required")
+                raise IdentifierInputInvalid("entity_id is required")
             if not isinstance(ns, str) or not isinstance(value, str):
-                raise ValueError("identifier_namespace and identifier_value must be strings")
+                raise IdentifierInputInvalid("identifier_namespace and identifier_value must be strings")
             validate_identifier_input(ns, value)
             row = await self._add_identifier_on(
                 conn, entity_id, ns, value, bool(item.get('is_primary', False)),
@@ -454,7 +502,7 @@ class IdentifierBatchMixin:
         except IdentifierStoreFailed as e:
             return {**base, 'status': 'store_failed', 'identifier': None,
                     'holder_entity_id': None, 'message': str(e)}
-        except ValueError as e:
+        except IdentifierInputInvalid as e:
             return {**base, 'status': 'invalid_request', 'identifier': None,
                     'holder_entity_id': None, 'message': str(e)}
         except (_asyncpg.PostgresError, _asyncpg.InterfaceError, asyncio.TimeoutError,
