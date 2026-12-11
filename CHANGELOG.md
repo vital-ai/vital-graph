@@ -10,7 +10,8 @@ external records makes one call per batch instead of two or three per record.
 The rest is SPARQL performance and correctness (`293`, `333`, `334`, `340`,
 `341`), space create/delete across instances (`342`, `348`), maintenance-job
 scheduling (`343`, `344`, `349`, `353`–`356`), FTS for Chinese/Japanese text,
-and deployment pins. The TypeScript client is unchanged.
+and deployment pins. The TypeScript client 0.1.7 adds the same registry
+methods (published after the 0.0.50 tag).
 
 ### Per install
 
@@ -72,6 +73,13 @@ Run as the role that owns the tables (`vitalgraph_user` on production).
   (resubmits `unanswered` until done), `count_identifiers`, `add_identifiers`,
   `get_capabilities`; `IdentifierEnvelope.holder_entity_id`; typed
   `BatchEntity`.
+- **TypeScript client 0.1.7** (published after the 0.0.50 tag):
+  `entityRegistry.lookupByIdentifiers`, `lookupByIdentifiersAll`,
+  `countIdentifiers`, `addIdentifiers`, `getCapabilities` (a 404 from an
+  older server is `not_found` with no features) and `addIdentifierWithStatus`
+  (keeps `status` and `holder_entity_id`; `addIdentifier` is unchanged);
+  `OperationStatus` gains `QUERY_FAILED` and `CONFLICT`. Additive; 0.1.6
+  callers are unaffected.
 - Statuses: malformed or over-limit requests are `invalid_request` in a 200
   body; a read the database fails is `query_failed`, a write `store_failed`
   (retryable), never an empty-looking success.

@@ -1,5 +1,6 @@
 import { BaseEndpoint } from './BaseEndpoint.js';
 import { validateRequired } from '../utils/params.js';
+import { VitalGraphClientError } from '../utils/errors.js';
 import type { VitalGraphResponse } from '../response/types.js';
 
 /** A registry data record (entity, location, relationship, …). Shape is
@@ -94,6 +95,145 @@ export interface FindSimilarOptions {
   minScore?: number;
 }
 
+// ----------------------------------------------------------------------
+// Batch identifier operations (server 0.0.50+)
+// ----------------------------------------------------------------------
+
+/** One identifier row as the registry returns it. */
+export interface IdentifierRecord {
+  identifier_id: number;
+  entity_id: string;
+  identifier_namespace: string;
+  identifier_value: string;
+  is_primary: boolean;
+  status: string;
+  created_time?: string | null;
+}
+
+/**
+ * `POST /identifiers/add` (and `addIdentifierWithStatus`). On `already_exists`,
+ * `holder_entity_id` names the holder: with `identifier` set it is this entity
+ * (the add was a no-op); with `identifier` null it is ANOTHER entity holding a
+ * declared-unique value. `store_failed` is a database failure (retryable).
+ */
+export type IdentifierEnvelope = VitalGraphResponse & {
+  identifier?: IdentifierRecord | null;
+  holder_entity_id?: string | null;
+};
+
+/** A `(namespace, value)` pair to look up. */
+export interface IdentifierPair {
+  namespace: string;
+  value: string;
+}
+
+/** A pair as accepted by `lookupByIdentifiers`: an object or a `[namespace, value]` tuple. */
+export type IdentifierPairInput = IdentifierPair | [string, string];
+
+/** Merge-chain outcome of a merged entity, with `resolveMerged`. */
+export type MergeResolution = 'resolved' | 'ambiguous' | 'cycle' | 'depth_limit' | 'deleted';
+
+/**
+ * One entity in a lookup-batch response. `type_key` and `entity_status` are
+ * always present; every other field is present ONLY when the request asked for
+ * it (absent, not null, otherwise).
+ */
+export interface BatchEntity {
+  type_key: string | null;
+  entity_status: string | null;
+  /** resolveMerged, merged entities only. */
+  resolution?: MergeResolution;
+  /** resolveMerged, merged entities only: set only when `resolution` is `resolved`. */
+  canonical_entity_id?: string | null;
+  /** A canonical entity that matched no pair itself. */
+  via_merge?: boolean;
+  /** includeIdentifiers: active identifiers in those namespaces, at most maxIdentifiersPerEntity. */
+  identifiers?: IdentifierRecord[];
+  identifiers_truncated?: boolean;
+  /** includeCounts: distinct active values per namespace. */
+  counts?: Record<string, number>;
+}
+
+export interface LookupIdentifiersOptions {
+  /** Return each matched entity's active identifiers in these namespaces (max 10). */
+  includeIdentifiers?: string[];
+  /** Return each matched entity's count of distinct active values per namespace (max 10). */
+  includeCounts?: string[];
+  /** Holders returned per pair (default 20, max 100; live entities kept first). */
+  maxEntitiesPerPair?: number;
+  /** Identifiers returned per entity (default 100, max 100). */
+  maxIdentifiersPerEntity?: number;
+  /** Classify merged entities' same-as chains and include the canonical entity. */
+  resolveMerged?: boolean;
+}
+
+/**
+ * `POST /identifiers/lookup-batch`. `status`: `found` / `empty` for the pairs
+ * answered, `invalid_request` (fix the request) or `query_failed` (retry).
+ * Completeness is `complete` + `unanswered`, never a status: resubmit
+ * `unanswered` (or use `lookupByIdentifiersAll`).
+ */
+export type IdentifierLookupBatchResponse = VitalGraphResponse & {
+  complete: boolean;
+  matches: Array<IdentifierPair & { entity_id: string }>;
+  entities: Record<string, BatchEntity>;
+  not_found: IdentifierPair[];
+  capped: IdentifierPair[];
+  unanswered: IdentifierPair[];
+};
+
+/** `POST /identifiers/count-batch`: distinct active values per namespace by entity id. */
+export type IdentifierCountBatchResponse = VitalGraphResponse & {
+  counts: Record<string, Record<string, number>>;
+  unknown_ids: string[];
+  deleted_ids: string[];
+};
+
+export interface IdentifierAddBatchItem {
+  entity_id: string;
+  identifier_namespace: string;
+  identifier_value: string;
+  is_primary?: boolean;
+  created_by?: string;
+  notes?: string;
+}
+
+/**
+ * One add-batch item, in request order. `status`: `created`, `already_exists`
+ * (see `holder_entity_id` / `identifier`), `invalid_request` (don't retry the
+ * item as is) or `store_failed` (retry).
+ */
+export interface IdentifierAddBatchResult {
+  index: number;
+  status: string;
+  entity_id: string | null;
+  identifier_namespace: string | null;
+  identifier_value: string | null;
+  identifier: IdentifierRecord | null;
+  holder_entity_id: string | null;
+  message: string;
+}
+
+/**
+ * `POST /identifiers/add-batch`. Top-level `status`: `ok`, `partial`,
+ * `store_failed` (no item succeeded and one is retryable) or `invalid_request`.
+ * `results` is null when the request itself was rejected (no item looked at).
+ */
+export type IdentifierAddBatchResponse = VitalGraphResponse & {
+  results: IdentifierAddBatchResult[] | null;
+};
+
+/** `GET /capabilities`. `status: 'not_found'` and no features: a server predating it. */
+export type RegistryCapabilitiesResponse = VitalGraphResponse & {
+  features: string[];
+  limits: Record<string, unknown>;
+  server_version?: string | null;
+};
+
+function pairObject(p: IdentifierPairInput): IdentifierPair {
+  return Array.isArray(p) ? { namespace: p[0], value: p[1] } : { namespace: p.namespace, value: p.value };
+}
+
 export class EntityRegistryEndpoint extends BaseEndpoint {
   // ------------------------------------------------------------------
   // Entity CRUD
@@ -145,13 +285,30 @@ export class EntityRegistryEndpoint extends BaseEndpoint {
   // Identifiers
   // ------------------------------------------------------------------
 
+  /**
+   * Add an identifier; returns the identifier, or null when nothing came back.
+   *
+   * From server 0.0.50 a re-add of a value the entity already holds returns the
+   * EXISTING identifier (status `already_exists`) rather than creating a second
+   * row, so this result alone can't tell created from already held. Use
+   * `addIdentifierWithStatus` for the status and `holder_entity_id`.
+   */
   async addIdentifier(entityId: string, data: Record<string, unknown>): Promise<RegistryRecord | null> {
+    const body = await this.addIdentifierWithStatus(entityId, data);
+    return (body.identifier as RegistryRecord | null | undefined) ?? null;
+  }
+
+  /**
+   * Add an identifier and return the whole envelope: `status` (`created`,
+   * `already_exists`, `invalid_request`, `store_failed`), `identifier`, and on
+   * `already_exists` the `holder_entity_id`. Idempotent on server 0.0.50+.
+   */
+  async addIdentifierWithStatus(entityId: string, data: Record<string, unknown>): Promise<IdentifierEnvelope> {
     validateRequired({ entity_id: entityId });
-    const body = await this.request<RegistryEnvelope<'identifier'>>('POST', '/api/registry/identifiers/add', {
+    return this.request<IdentifierEnvelope>('POST', '/api/registry/identifiers/add', {
       params: { entity_id: entityId },
       json: data,
     });
-    return body.identifier ?? null;
   }
 
   async listIdentifiers(entityId: string): Promise<RegistryListEnvelope<'identifiers'>> {
@@ -174,6 +331,118 @@ export class EntityRegistryEndpoint extends BaseEndpoint {
         params: { namespace, value },
       });
     return body.entities ?? [];
+  }
+
+  // ------------------------------------------------------------------
+  // Batch identifier operations (server 0.0.50+; check getCapabilities)
+  // ------------------------------------------------------------------
+
+  /**
+   * Who holds each `(namespace, value)` pair, in one call (up to 1,000 pairs).
+   * A response may answer only a prefix of the pairs (`complete: false`, the rest
+   * in `unanswered`); `lookupByIdentifiersAll` resubmits until done.
+   */
+  async lookupByIdentifiers(
+    pairs: IdentifierPairInput[],
+    options: LookupIdentifiersOptions = {},
+  ): Promise<IdentifierLookupBatchResponse> {
+    const json: Record<string, unknown> = {
+      pairs: pairs.map(pairObject),
+      resolve_merged: options.resolveMerged ?? false,
+    };
+    if (options.includeIdentifiers !== undefined) json.include_identifiers = options.includeIdentifiers;
+    if (options.includeCounts !== undefined) json.include_counts = options.includeCounts;
+    if (options.maxEntitiesPerPair !== undefined) json.max_entities_per_pair = options.maxEntitiesPerPair;
+    if (options.maxIdentifiersPerEntity !== undefined) {
+      json.max_identifiers_per_entity = options.maxIdentifiersPerEntity;
+    }
+    return this.request<IdentifierLookupBatchResponse>('POST', '/api/registry/identifiers/lookup-batch', { json });
+  }
+
+  /**
+   * `lookupByIdentifiers`, resubmitting `unanswered` until every pair is answered,
+   * merged into one response (`complete: true`). Returns a failing response
+   * (`invalid_request` / `query_failed`) as is. The server guarantees the first
+   * pair of every request fits, so each round makes progress; a round that makes
+   * none stops with `complete: false`.
+   */
+  async lookupByIdentifiersAll(
+    pairs: IdentifierPairInput[],
+    options: LookupIdentifiersOptions = {},
+  ): Promise<IdentifierLookupBatchResponse> {
+    let merged: IdentifierLookupBatchResponse | null = null;
+    let remaining = pairs.map(pairObject);
+    while (remaining.length) {
+      const resp = await this.lookupByIdentifiers(remaining, options);
+      if (resp.status !== 'found' && resp.status !== 'empty') return resp;
+      if (merged === null) {
+        merged = { ...resp, matches: [...resp.matches], entities: { ...resp.entities },
+                   not_found: [...resp.not_found], capped: [...resp.capped], unanswered: [] };
+      } else {
+        merged.matches.push(...resp.matches);
+        for (const [id, ent] of Object.entries(resp.entities)) {
+          if (!(id in merged.entities)) merged.entities[id] = ent;
+        }
+        merged.not_found.push(...resp.not_found);
+        merged.capped.push(...resp.capped);
+        if (resp.status === 'found') merged.status = 'found';
+      }
+      if (resp.complete || !resp.unanswered.length) {
+        merged.complete = true;
+        merged.unanswered = [];
+        break;
+      }
+      if (resp.unanswered.length >= remaining.length) {   // no progress: never loop
+        merged.complete = false;
+        merged.unanswered = [...resp.unanswered];
+        break;
+      }
+      remaining = resp.unanswered;
+    }
+    return merged ?? this.lookupByIdentifiers(pairs, options);
+  }
+
+  /**
+   * Distinct active values per namespace for each entity (up to 1,000 ids,
+   * 10 namespaces). Ids with no entity are in `unknown_ids`, deleted ones in
+   * `deleted_ids`.
+   */
+  async countIdentifiers(entityIds: string[], namespaces: string[]): Promise<IdentifierCountBatchResponse> {
+    return this.request<IdentifierCountBatchResponse>('POST', '/api/registry/identifiers/count-batch', {
+      json: { entity_ids: entityIds, namespaces },
+    });
+  }
+
+  /**
+   * Up to 500 idempotent identifier adds in one call, each in its own
+   * transaction; `results` in request order. Safe to replay: a repeat answers
+   * `already_exists` for what the first one added.
+   */
+  async addIdentifiers(items: IdentifierAddBatchItem[]): Promise<IdentifierAddBatchResponse> {
+    return this.request<IdentifierAddBatchResponse>('POST', '/api/registry/identifiers/add-batch', {
+      json: { items },
+    });
+  }
+
+  /**
+   * The registry contract features this server implements, its limits and
+   * version. A server older than 0.0.50 answers 404, returned here as status
+   * `not_found` with no features, meaning "none of these". Check for
+   * `idempotent_identifier_add` before dropping a read-before-add.
+   */
+  async getCapabilities(): Promise<RegistryCapabilitiesResponse> {
+    try {
+      return await this.request<RegistryCapabilitiesResponse>('GET', '/api/registry/capabilities');
+    } catch (err) {
+      if (err instanceof VitalGraphClientError && err.statusCode === 404) {
+        return {
+          error_code: 0, status_code: 404, metadata: {},
+          status: 'not_found', success: false, features: [], limits: {},
+          message: 'server predates /api/registry/capabilities',
+        };
+      }
+      throw err;
+    }
   }
 
   // ------------------------------------------------------------------
