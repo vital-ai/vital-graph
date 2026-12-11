@@ -23,8 +23,12 @@ export enum OperationStatus {
   ALREADY_EXISTS = 'already_exists',
   NOT_FOUND = 'not_found',
   PARTIAL = 'partial',
+  /** The target changed since the caller read it; the write was refused. */
+  CONFLICT = 'conflict',
   INVALID_REQUEST = 'invalid_request',
   STORE_FAILED = 'store_failed',
+  /** A READ did not complete (timeout, cancellation, lost connection): retry. Never "empty". */
+  QUERY_FAILED = 'query_failed',
   ERROR = 'error',
 }
 
