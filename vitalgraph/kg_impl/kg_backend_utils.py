@@ -2137,6 +2137,14 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
 
             async with self.backend.db_impl.connection_pool.acquire() as conn:
                 async with conn.transaction():
+                    # SERIALIZE ON THE ENTITY, as update_entity_graph does (`issues/173`). This
+                    # delete-then-insert was atomic but not exclusive: two at once (vital-ai-api
+                    # recording a conversation's last activity for two messages sent together) each
+                    # deleted what the other hadn't inserted yet, leaving the entity with two
+                    # modification times, which reads back as nothing. The lock ends with the transaction.
+                    from ..db.sparql_sql.entity_lock import lock_entities
+                    await lock_entities(conn, [entity_uri])
+
                     # Delete only entity's own quads
                     result = await conn.execute(
                         f"DELETE FROM {t['rdf_quad']} "
@@ -2165,8 +2173,10 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
             _t1 = _time.monotonic()
             self.logger.info("⏱️  update_entity_subject_only: %.3fs", _t1 - _t0)
             return True
+        except EntityLockTimeout as e:
+            return self._lock_timeout_failed("update_entity_subject_only", e, 1)
         except Exception as e:
-            self.logger.error("update_entity_subject_only failed: %s", e)
+            self.logger.error("update_entity_subject_only failed: %s", describe_exception(e))
             return False
 
     async def update_subjects_graph(self, space_id: str, graph_id: str,
