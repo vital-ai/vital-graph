@@ -34,7 +34,14 @@ dependencies = [
     # A bound in an extra cannot constrain a transitive dependency of a core
     # one. If the bound is real it belongs here.
     "datasketch>=1.9.0,<2.0",
-    "vital-ai-haley-kg>=0.1.24",
+    # PINNED. 0.1.26 adds the KG prototype constraint properties
+    # (hasKGMin/MaxCardinality, hasKGAllowedEntityTypes, hasKGAllowedValues,
+    # hasKGAllowedValueTaxonomy; hasKGParticipationType on
+    # Edge_hasKGSlotProtoType); 0.1.27 adds KGDocumentRepository and the
+    # KGDocument file/repository properties. A domain release changes which
+    # properties objects accept, so upgrades are deliberate. Keep in step
+    # with `heavy`.
+    "vital-ai-haley-kg==0.1.27",
     "python-dotenv",
     "rdflib>=7.0.0",
     "PyLD>=2.0.0",
@@ -54,7 +61,7 @@ dependencies = [
 # Slow-building deps (native compilation / large downloads) — cached separately in Docker
 heavy = [
     "vital-ai-vitalsigns>=0.1.57",
-    "vital-ai-haley-kg>=0.1.24",
+    "vital-ai-haley-kg==0.1.27",
     "torch>=2.0.0",
     "transformers>=4.30.0",
     "sentencepiece>=0.1.99",
