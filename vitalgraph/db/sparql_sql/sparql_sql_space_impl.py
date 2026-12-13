@@ -699,7 +699,12 @@ class _SparqlSQLDbOpsAdapter:
                                      transaction=None, auto_commit: bool = True) -> int:
         if not quads:
             return 0
-        return await self._impl.remove_rdf_quads_batch(space_id, quads)
+        # Pass the caller's connection through, as add_rdf_quads_batch does.
+        # Dropping it committed the delete outside the caller's transaction
+        # (`issues/357`).
+        conn = transaction.get_connection() if transaction else None
+        return await self._impl.remove_rdf_quads_batch(
+            space_id, quads, connection=conn)
 
     async def add_rdf_quads_batch_bulk(self, space_id: str, quads: list,
                                       connection=None) -> int:
@@ -2573,15 +2578,25 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
             raise
 
     async def remove_rdf_quads_batch(self, space_id: str,
-                                      quads: List[tuple]) -> int:
+                                      quads: List[tuple],
+                                      connection=None) -> int:
+        """Delete these quads and maintain the derived tables.
+
+        With `connection`, everything runs on it, inside the caller's
+        transaction: the caller's commit or rollback covers the delete. That
+        is what `ObjectsImpl.update_objects_batch` needs ("lock, read, delete,
+        insert, in one transaction") and what it used to NOT get — the
+        `db_ops` wrapper dropped the transaction and this acquired its own
+        connection, so an update committed its delete on its own, before the
+        insert (`issues/357`). Without one, it runs in a transaction of its
+        own, as before.
+        """
         try:
             t = self.schema.get_table_names(space_id)
             removed = 0
-            async with self._db._pool.acquire() as conn:
-              # Atomic: run the multi-statement delete loop in one transaction so
-              # a raise mid-loop rolls back cleanly rather than leaving the pooled
-              # connection in an aborted state (issue 019 hardening).
-              async with conn.transaction():
+
+            async def _do(conn):
+                nonlocal removed
                 # Resolve every quad FIRST, so the derived tables can be synced
                 # before the quads they are derived from disappear.
                 delete_rows = []
@@ -2647,6 +2662,16 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                     conn, space_id, unique_subjects)
                 await sync_frame_prop_sort_after_change(
                     conn, space_id, unique_subjects)
+            if connection is not None:
+                await _do(connection)
+            else:
+                async with self._db._pool.acquire() as conn:
+                    # Atomic: run the multi-statement delete loop in one
+                    # transaction so a raise mid-loop rolls back cleanly rather
+                    # than leaving the pooled connection in an aborted state
+                    # (issue 019 hardening).
+                    async with conn.transaction():
+                        await _do(conn)
             self._invalidate_counts_for_quads(space_id, quads)
             return removed
         except Exception as e:
