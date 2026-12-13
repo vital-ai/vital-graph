@@ -1299,12 +1299,14 @@ class KGEntitiesEndpoint:
                 self.update_processor = KGEntityUpdateProcessor()
             insert_quads = await self.update_processor._build_insert_quads_for_objects([entity_obj], graph_id)
 
-            # Execute entity-subject-only update
-            success = await backend_adapter.update_entity_subject_only(
+            # Execute entity-subject-only update (locked on the entity; returns
+            # a SubjectOnlyUpdate outcome, not a bool — every member is truthy).
+            from ..kg_impl.kg_backend_utils import SubjectOnlyUpdate
+            outcome = await backend_adapter.update_entity_subject_only(
                 space_id, graph_id, entity_uri, insert_quads
             )
 
-            if success:
+            if outcome == SubjectOnlyUpdate.UPDATED:
                 await self._invalidate_entity_cache(space_id, graph_id, entity_uri)
                 _bi = getattr(backend_adapter, 'backend', None)
                 if _bi:
@@ -1313,6 +1315,21 @@ class KGEntitiesEndpoint:
                     status=OperationStatus.UPDATED,
                     message=f"Successfully updated entity (entity_only): {entity_uri}",
                     updated_uri=entity_uri
+                )
+            elif outcome == SubjectOnlyUpdate.NOT_FOUND:
+                # Deleted after the existence check above; nothing was written.
+                return EntityUpdateResponse(
+                    status=OperationStatus.NOT_FOUND,
+                    message=f"Entity {entity_uri} does not exist. Use CREATE mode to create new entities.",
+                    updated_uri=""
+                )
+            elif outcome == SubjectOnlyUpdate.LOCK_TIMEOUT:
+                return EntityUpdateResponse(
+                    status=OperationStatus.STORE_FAILED,
+                    message=(f"Failed to update entity (entity_only): {entity_uri}: "
+                             f"another write to this entity held its lock past the "
+                             f"lock timeout; nothing was written, retry"),
+                    updated_uri=""
                 )
             else:
                 return EntityUpdateResponse(

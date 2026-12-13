@@ -153,6 +153,27 @@ from ..utils.background import BackgroundTasks
 # For the re-raises below. Imports nothing from vitalgraph, so this cannot cycle.
 from .refusals import RequestRefused
 
+import enum as _enum
+
+
+class SubjectOnlyUpdate(str, _enum.Enum):
+    """Outcome of `update_entity_subject_only`.
+
+    A bool could not tell the caller WHY a write did not happen: the entity
+    vanished since the caller looked (NOT_FOUND), another write to it held the
+    entity lock past `lock_timeout` (LOCK_TIMEOUT — contention, worth a retry),
+    or the write failed (FAILED).
+    """
+    UPDATED = "updated"
+    NOT_FOUND = "not_found"
+    LOCK_TIMEOUT = "lock_timeout"
+    FAILED = "failed"
+
+
+class _EntityGone(Exception):
+    """Raised inside the write's transaction to roll it back when the entity
+    no longer exists under the lock."""
+
 # Post-write aux-table ANALYZE, scheduled per space (`issues/253`).
 _AUX_ANALYZE_TASKS = BackgroundTasks("aux-table ANALYZE")
 
@@ -2106,8 +2127,22 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
 
     async def update_entity_subject_only(self, space_id: str, graph_id: str,
                                           entity_uri: str,
-                                          insert_quads: List[tuple]) -> bool:
-        """Atomically replace only the entity's own quads (subject = entity_uri).
+                                          insert_quads: List[tuple]) -> "SubjectOnlyUpdate":
+        """Atomically and exclusively replace only the entity's own quads
+        (subject = entity_uri). Returns a `SubjectOnlyUpdate` outcome.
+
+        SERIALIZED ON THE ENTITY (`issues/173`), with the same lock and key as
+        `update_entity_graph`. The delete-then-insert was atomic but not
+        exclusive: two concurrent subject-only updates of one entity each deleted
+        what the other had not inserted yet, so both inserts landed and the
+        entity carried two values of single-valued properties (two modification
+        times), which reads back as nothing.
+
+        THE ENTITY MUST STILL EXIST UNDER THE LOCK. The caller checks existence
+        before calling, outside any lock; an entity deleted in between used to be
+        recreated here as its bare subject quads (no frames) and reported
+        updated. Deleting zero quads under the lock means it is gone: the
+        transaction rolls back and the outcome is NOT_FOUND.
 
         Unlike update_entity_graph which deletes ALL subjects with hasKGGraphURI,
         this only deletes quads where the subject IS the entity itself, preserving
@@ -2137,6 +2172,11 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
 
             async with self.backend.db_impl.connection_pool.acquire() as conn:
                 async with conn.transaction():
+                    # Serialize on the entity, before anything is read or
+                    # deleted; released when this transaction ends.
+                    from ..db.sparql_sql.entity_lock import lock_entities
+                    await lock_entities(conn, [entity_uri])
+
                     # Delete only entity's own quads
                     result = await conn.execute(
                         f"DELETE FROM {t['rdf_quad']} "
@@ -2146,6 +2186,10 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
                     deleted = int(result.split()[-1]) if result else 0
                     self.logger.info("update_entity_subject_only: deleted %d quads for %s",
                                      deleted, entity_uri)
+                    if deleted == 0:
+                        # Gone since the caller's existence check: roll back
+                        # rather than recreate a frameless entity.
+                        raise _EntityGone(entity_uri)
 
                     # Insert new entity quads
                     if insert_quads:
@@ -2164,10 +2208,17 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
 
             _t1 = _time.monotonic()
             self.logger.info("⏱️  update_entity_subject_only: %.3fs", _t1 - _t0)
-            return True
+            return SubjectOnlyUpdate.UPDATED
+        except _EntityGone:
+            self.logger.info("update_entity_subject_only: %s no longer exists; "
+                             "nothing written", entity_uri)
+            return SubjectOnlyUpdate.NOT_FOUND
+        except EntityLockTimeout as e:
+            self._lock_timeout_failed("update_entity_subject_only", e, 1)
+            return SubjectOnlyUpdate.LOCK_TIMEOUT
         except Exception as e:
-            self.logger.error("update_entity_subject_only failed: %s", e)
-            return False
+            self.logger.error("update_entity_subject_only failed: %s", describe_exception(e))
+            return SubjectOnlyUpdate.FAILED
 
     async def update_subjects_graph(self, space_id: str, graph_id: str,
                                      subject_uris: List[str],
