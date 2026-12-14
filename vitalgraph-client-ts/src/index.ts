@@ -57,6 +57,10 @@ export type {
   KGSlotPrototypeView,
   KGPrototypeTypeRef,
   KGPrototypeGetOptions,
+  KGPrototypeWriteResponse,
+  KGPrototypeSearchResponse,
+  KGPrototypeSearchHit,
+  JsonQuad,
 } from './endpoint/KGPrototypesEndpoint.js';
 export { SearchMappingsEndpoint } from './endpoint/SearchMappingsEndpoint.js';
 export type {

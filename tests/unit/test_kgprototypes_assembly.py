@@ -121,3 +121,46 @@ def test_every_query_is_scoped_to_the_graph():
               R.list_query(g, R.FRAME_PROTO, 10, 0), R.count_query(g, R.FRAME_PROTO),
               R.documentation_query(g, ["urn:t"])):
         assert f"GRAPH <{g}>" in q
+
+
+def test_search_query_scores_types_and_joins_their_prototypes():
+    q = R.search_query("urn:g:1", "frame", 'buy "goods" \\ now', "hybrid", 5)
+    assert "GRAPH <urn:g:1>" in q
+    assert "vg:hybridSearch(?type, \"buy \\\"goods\\\" \\\\ now\", \"kgtype_default\", 0.5)" in q
+    assert f"?proto <{R.HAS_FRAME_TYPE}> ?type" in q and f"<{R.FRAME_PROTO}>" in q
+    assert "LIMIT 5" in q
+    e = R.search_query("urn:g:1", "entity", "recipe", "fts", 3)
+    assert "vg:textSearch(?type, \"recipe\", \"kgtype_default\")" in e
+    assert f"?proto <{R.HAS_ENTITY_TYPE}> ?type" in e
+
+
+def test_name_search_query_needs_every_word_and_escapes():
+    q = R.name_search_query("urn:g:1", "frame", 'Buy  "Goods"', 7)
+    assert "GRAPH <urn:g:1>" in q
+    assert 'CONTAINS(LCASE(STR(?name)), "buy") && CONTAINS(LCASE(STR(?name)), "\\"goods\\"")' in q
+    assert f"?proto <{R.HAS_FRAME_TYPE}> ?type" in q and "LIMIT 7" in q
+    assert "vg:" not in q   # no search function: works in any space
+
+
+def test_search_falls_back_to_names_without_the_type_index():
+    import asyncio
+
+    seen = []
+
+    class Reader(R.KGPrototypesReadImpl):
+        def __init__(self, indexed):
+            super().__init__()
+            self.indexed = indexed
+
+        async def has_type_search(self, backend, space_id, mode):
+            return self.indexed
+
+        async def _select(self, backend, space_id, query):
+            seen.append(query)
+            return [{"proto": {"value": "urn:p"}, "type": {"value": "urn:t"}, "name": {"value": "Buy"}}]
+
+    hits, mode = asyncio.run(Reader(False).search(None, "sp", "urn:g", "frame", "buy", "hybrid", 5))
+    assert mode == "name" and "vg:hybridSearch" not in seen[-1] and "CONTAINS" in seen[-1]
+    assert hits == [{"prototype_uri": "urn:p", "type_uri": "urn:t", "type_name": "Buy", "score": None}]
+    _, mode = asyncio.run(Reader(True).search(None, "sp", "urn:g", "frame", "buy", "fts", 5))
+    assert mode == "fts" and "vg:textSearch" in seen[-1]

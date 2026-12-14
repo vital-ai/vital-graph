@@ -144,6 +144,61 @@ def count_query(graph_id: str, proto_class: str) -> str:
 }}"""
 
 
+SEARCH_FUNCS = {"hybrid": "hybridSearch", "fts": "textSearch", "vector": "vectorSimilarity"}
+
+
+def _sparql_string(text: str) -> str:
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
+
+
+def search_query(graph_id: str, kind: str, text: str, mode: str = "hybrid", limit: int = 10,
+                 index: str = "kgtype_default", alpha: float = 0.5) -> str:
+    """Prototypes whose TYPE matches `text`, best first (prototype plan §4).
+
+    The type search the space already has (`index`, over the type's name and
+    descriptions) scores the frame or entity types in the graph; each scored
+    type is joined to its prototypes by `hasKGFrameType` / `hasKGEntityType`.
+    A type with several prototypes (scenarios) yields one row per prototype."""
+    type_cls, proto_cls, prop = ((KG + "KGFrameType", FRAME_PROTO, HAS_FRAME_TYPE) if kind == "frame"
+                                 else (KG + "KGEntityType", ENTITY_PROTO, HAS_ENTITY_TYPE))
+    fn = SEARCH_FUNCS[mode]
+    args = f'{_sparql_string(text)}, "{index}"' + (f", {float(alpha)}" if mode == "hybrid" else "")
+    return PREFIXES + f"""PREFIX vg: <http://vital.ai/ontology/vitalgraph#>
+SELECT ?proto ?type ?name ?score WHERE {{
+  GRAPH <{graph_id}> {{
+    ?type vc:vitaltype <{type_cls}> .
+    ?type vc:hasName ?name .
+    BIND(vg:{fn}(?type, {args}) AS ?score)
+    FILTER(BOUND(?score))
+    ?proto <{prop}> ?type .
+    ?proto vc:vitaltype <{proto_cls}> .
+  }}
+}} ORDER BY DESC(?score) ?proto LIMIT {int(limit)}"""
+
+
+def name_search_query(graph_id: str, kind: str, text: str, limit: int = 10) -> str:
+    """Prototypes whose type NAME contains every word of `text` (case-insensitive),
+    by name. For a space without the type search index (`kgtype_default` is set up
+    per space as an explicit step; only `sp_kg_types` gets it at creation)."""
+    type_cls, proto_cls, prop = ((KG + "KGFrameType", FRAME_PROTO, HAS_FRAME_TYPE) if kind == "frame"
+                                 else (KG + "KGEntityType", ENTITY_PROTO, HAS_ENTITY_TYPE))
+    words = [w for w in text.lower().split() if w] or [text.lower()]
+    filters = " && ".join(f"CONTAINS(LCASE(STR(?name)), {_sparql_string(w)})" for w in words)
+    return PREFIXES + f"""SELECT ?proto ?type ?name WHERE {{
+  GRAPH <{graph_id}> {{
+    ?type vc:vitaltype <{type_cls}> .
+    ?type vc:hasName ?name .
+    FILTER({filters})
+    ?proto <{prop}> ?type .
+    ?proto vc:vitaltype <{proto_cls}> .
+  }}
+}} ORDER BY ?name ?proto LIMIT {int(limit)}"""
+
+
+KGTYPE_INDEX = "kgtype_default"
+SEARCH_INDEX_TABLES = {"hybrid": ("vec", "fts"), "fts": ("fts",), "vector": ("vec",)}
+
+
 def documentation_query(graph_id: str, type_uris: Sequence[str]) -> str:
     """The guide linked from each type, as `/kgtypes/documentation` writes it
     (type --Edge_hasKGEdge--> KGDocument), in this graph."""
@@ -328,6 +383,56 @@ def prototype_subjects(idx: BySubject, view: Dict[str, Any]) -> List[str]:
     return out
 
 
+# ── direct SQL fetch (sparql_sql backend) ─────────────────────────────────
+#
+# The two SPARQL queries above go through SPARQL->SQL generation; at FrameNet
+# scale (1,221 frame / 11,428 slot prototypes) a page of 20 frame prototypes
+# spent ~150 ms executing the discovery query and ~40-90 ms generating SQL for
+# a VALUES list of ~470 subjects. Every lookup here is simple — "edges of this
+# class whose source is one of these", "all triples of these subjects" — and
+# a URI's term id is deterministic (`_generate_term_uuid`), so they run as
+# indexed SQL on the space's quad and term tables (the pattern the
+# vectorization modules use).
+
+_EDGES_SQL = """SELECT q.subject_uuid AS edge, d.object_uuid AS dest
+FROM {quad} q
+JOIN {quad} v ON v.subject_uuid = q.subject_uuid AND v.context_uuid = $1
+             AND v.predicate_uuid = $2 AND v.object_uuid = $3
+LEFT JOIN {quad} d ON d.subject_uuid = q.subject_uuid AND d.context_uuid = $1
+                  AND d.predicate_uuid = $4
+WHERE q.context_uuid = $1 AND q.predicate_uuid = $5 AND q.object_uuid = ANY($6::uuid[])"""
+
+_TRIPLES_SQL = """SELECT s.term_text AS s, p.term_text AS p, o.term_text AS o, o.term_type AS ot,
+       o.lang AS lang, dt.datatype_uri AS dt
+FROM {quad} q
+JOIN {term} s ON s.term_uuid = q.subject_uuid
+JOIN {term} p ON p.term_uuid = q.predicate_uuid
+JOIN {term} o ON o.term_uuid = q.object_uuid
+LEFT JOIN {datatype} dt ON dt.datatype_id = o.datatype_id
+WHERE q.context_uuid = $1 AND q.subject_uuid = ANY($2::uuid[])"""
+
+
+def _uid(uri: str):
+    from vitalgraph.db.sparql_sql.sparql_sql_space_impl import _generate_term_uuid
+    return _generate_term_uuid(uri, "U")
+
+
+def _row_to_triple(r):
+    from rdflib import BNode
+    ot = r["ot"]
+    if ot == "U":
+        o = URIRef(r["o"])
+    elif ot == "B":
+        o = BNode(r["o"])
+    elif r["lang"]:
+        o = Literal(r["o"], lang=r["lang"])
+    elif r["dt"]:
+        o = Literal(r["o"], datatype=URIRef(r["dt"]))
+    else:
+        o = Literal(r["o"])
+    return (URIRef(r["s"]), URIRef(r["p"]), o)
+
+
 # ── reader ─────────────────────────────────────────────────────────────────
 
 class KGPrototypesReadImpl:
@@ -351,6 +456,66 @@ class KGPrototypesReadImpl:
         rows = await self._select(backend, space_id, by_type_query(graph_id, cls, prop, type_uris))
         return sorted({r["proto"]["value"] for r in rows if "proto" in r})
 
+    @staticmethod
+    def _sql_context(backend, space_id: str):
+        """(pool, table names) when the backend is the sparql_sql space impl."""
+        impl = getattr(backend, "backend", None)
+        pool = getattr(getattr(impl, "db_impl", None), "connection_pool", None)
+        schema = getattr(impl, "schema", None)
+        if pool is None or schema is None:
+            return None, None
+        try:
+            t = schema.get_table_names(space_id)
+        except Exception:
+            return None, None
+        if not all(k in t for k in ("rdf_quad", "term", "datatype")):
+            return None, None
+        return pool, t
+
+    async def _fetch_sql(self, pool, t, graph_id: str, kind: str, uris: Sequence[str]) -> Triples:
+        """All triples of the prototypes' objects, level by level, in SQL."""
+        g = _uid(graph_id)
+        vt, src, dst = _uid(VITALTYPE), _uid(EDGE_SOURCE), _uid(EDGE_DEST)
+        edges_sql = _EDGES_SQL.format(quad=t["rdf_quad"])
+        triples_sql = _TRIPLES_SQL.format(quad=t["rdf_quad"], term=t["term"], datatype=t["datatype"])
+        triples: Triples = []
+
+        async with pool.acquire() as conn:
+            async def edges(sources, edge_cls):
+                if not sources:
+                    return [], []
+                rows = await conn.fetch(edges_sql, g, vt, _uid(edge_cls), dst, src, list(sources))
+                return [r["edge"] for r in rows], [r["dest"] for r in rows if r["dest"] is not None]
+
+            async def fetch_triples(subject_uuids):
+                subject_uuids = list(dict.fromkeys(subject_uuids))
+                out = []
+                for i in range(0, len(subject_uuids), 1000):
+                    out += [_row_to_triple(r) for r in
+                            await conn.fetch(triples_sql, g, subject_uuids[i:i + 1000])]
+                return out
+
+            def objects_of(trs, prop):
+                return {str(o) for s, p, o in trs if str(p) == prop}
+
+            roots = [_uid(u) for u in uris]
+            if kind == "entity":
+                fe, fps = await edges(roots, EDGE_FRAME_PROTO)
+                level = await fetch_triples(roots + fe + fps)
+                types = objects_of(level, HAS_ENTITY_TYPE) | objects_of(level, HAS_FRAME_TYPE)
+            else:
+                fps = roots
+                level = await fetch_triples(fps)
+                types = objects_of(level, HAS_FRAME_TYPE)
+            triples += level
+            se, sps = await edges(fps, EDGE_SLOT_PROTO)
+            slot_level = await fetch_triples(se + sps)
+            triples += slot_level
+            types |= objects_of(slot_level, HAS_SLOT_TYPE)
+            if types:
+                triples += await fetch_triples([_uid(u) for u in sorted(types)])
+        return triples
+
     async def fetch(self, backend, space_id: str, graph_id: str, kind: str,
                     uris: Sequence[str], include_documentation: bool = False
                     ) -> Tuple[List[Dict[str, Any]], Triples]:
@@ -359,12 +524,16 @@ class KGPrototypesReadImpl:
         uris = list(dict.fromkeys(uris))
         if not uris:
             return [], []
-        rows = await self._select(backend, space_id, subjects_query(graph_id, kind, uris))
-        subjects = sorted({r[v]["value"] for r in rows for v in SUBJECT_VARS
-                           if r.get(v, {}).get("type") == "uri"} | set(uris))
-        triples: Triples = []
-        for i in range(0, len(subjects), 500):
-            triples += await self._triples(backend, space_id, triples_query(graph_id, subjects[i:i + 500]))
+        pool, tables = self._sql_context(backend, space_id)
+        if pool is not None:
+            triples = await self._fetch_sql(pool, tables, graph_id, kind, uris)
+        else:
+            rows = await self._select(backend, space_id, subjects_query(graph_id, kind, uris))
+            subjects = sorted({r[v]["value"] for r in rows for v in SUBJECT_VARS
+                               if r.get(v, {}).get("type") == "uri"} | set(uris))
+            triples = []
+            for i in range(0, len(subjects), 500):
+                triples += await self._triples(backend, space_id, triples_query(graph_id, subjects[i:i + 500]))
         idx = index_by_subject(triples)
         want_class = ENTITY_PROTO if kind == "entity" else FRAME_PROTO
         views = []
@@ -387,6 +556,33 @@ class KGPrototypesReadImpl:
         for v in views:
             keep.update(prototype_subjects(idx, v))
         return views, [t for t in triples if str(t[0]) in keep]
+
+    async def search(self, backend, space_id: str, graph_id: str, kind: str, text: str,
+                     mode: str = "hybrid", limit: int = 10) -> Tuple[List[Dict[str, Any]], str]:
+        """Hits, and the mode actually used: `mode`, or "name" when the space has
+        no type search index for it (a name match instead of a failed query)."""
+        if not await self.has_type_search(backend, space_id, mode):
+            rows = await self._select(backend, space_id, name_search_query(graph_id, kind, text, limit))
+            mode = "name"
+        else:
+            rows = await self._select(backend, space_id, search_query(graph_id, kind, text, mode, limit))
+        return [{"prototype_uri": r["proto"]["value"], "type_uri": r["type"]["value"],
+                 "type_name": r.get("name", {}).get("value"),
+                 "score": float(r["score"]["value"]) if "score" in r else None}
+                for r in rows if "proto" in r and "type" in r], mode
+
+    async def has_type_search(self, backend, space_id: str, mode: str) -> bool:
+        """Whether the space has the `kgtype_default` tables `mode` reads. Without a
+        SQL context (another backend) assume it does and let the query decide."""
+        pool, _ = self._sql_context(backend, space_id)
+        if pool is None:
+            return True
+        from ..db.sparql_sql.space_names import space_prefix
+        names = [f"{space_prefix(space_id)}_{kind}_{KGTYPE_INDEX}" for kind in SEARCH_INDEX_TABLES[mode]]
+        async with pool.acquire() as conn:
+            found = await conn.fetchval(
+                "SELECT count(*) FROM unnest($1::text[]) n WHERE to_regclass(n) IS NOT NULL", names)
+        return found == len(names)
 
     async def list(self, backend, space_id: str, graph_id: str, kind: str,
                    page_size: int, offset: int) -> Tuple[List[str], int]:

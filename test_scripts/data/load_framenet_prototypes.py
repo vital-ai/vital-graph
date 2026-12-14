@@ -1,560 +1,283 @@
 #!/usr/bin/env python3
 """
-FrameNet KG Types & Prototypes Loader
-======================================
+FrameNet KG Types & Prototypes Loader (test data)
+=================================================
 
-Loads FrameNet frame data into KG Type and KG Prototype objects for testing
-the KG types and prototypes implementation.
+Builds KG types and KG prototypes from FrameNet 1.7 (~1,221 frames, 11,428 frame
+elements) as VitalSigns objects, and loads them through the API: types via
+`/objects`, prototypes via `/kgprototypes`. FrameNet is TEST DATA only — a
+convenient large, realistic set for the prototype API's scale test (prototype
+plan §1.1, phase 4); nothing in the model or API is shaped by it.
 
-FrameNet (~1,224 frames) provides a rich dataset of semantic frame definitions
-with typed slots (frame elements), frame relations (inheritance, subframe),
-and annotated examples — mapping cleanly onto the three-tier KG architecture:
+Mapping (prototype plan §2):
+  frame                -> KGFrameType  + KGFrameProtoType
+  frame element (FE)   -> KGSlotType (shared by FE name across frames)
+                          + KGSlotProtoType per frame, linked by Edge_hasKGSlotProtoType
+  FE coreType Core     -> slot edge hasKGMinCardinality 1; anything else 0
+  FE order             -> hasKGSlotRoleSequence (core first, then by FE id)
+  FE semType           -> slot value kind (hasKGSlotTypeClassURI): Sentient /
+                          physical things -> KGEntitySlot, Time -> KGDateTimeSlot,
+                          else KGTextSlot
+  frame inheritance    -> Edge_hasSubKGFrameType (type level)
+  --entity-protos N    -> N synthetic KGEntityProtoType "scenarios", each linking
+                          3-8 frame prototypes (FrameNet has no entities); several
+                          per entity type, since prototypes are scenarios
 
-  Tier 1 (Types):      KGFrameType, KGSlotType, KGEntityType
-  Tier 2 (Prototypes): KGFrameProtoType, KGSlotProtoType + edges
-  Tier 3 (Instances):  KGFrame, KGSlot subclasses (not generated here)
-
-Search testing:
-  Each KGFrameType and KGSlotType includes a rich natural-language description
-  (from FrameNet definitions). These descriptions are suitable for:
-    - Full-text / keyword search testing
-    - Vector embedding and semantic similarity search
-    - Testing prototype lookup via type description search (searching type
-      descriptions but surfacing related prototypes via graph traversal)
-
-Prerequisites:
-    pip install nltk
-    python -c "import nltk; nltk.download('framenet_v17')"
+Every URI is deterministic, so re-running is idempotent: types already present
+are reported as ALREADY_EXISTS, prototype upserts return NO_OP.
 
 Usage:
-    # Generate all objects as JSON-L
-    python load_framenet_prototypes.py --output framenet_kg_objects.jsonl
-
-    # Preview a single frame
-    python load_framenet_prototypes.py --preview Commerce_buy
-
-    # Generate with frame limit (for quick testing)
-    python load_framenet_prototypes.py --limit 50 --output framenet_kg_objects_50.jsonl
-
-    # Print statistics only
-    python load_framenet_prototypes.py --stats
+    python test_scripts/data/load_framenet_prototypes.py --stats
+    python test_scripts/data/load_framenet_prototypes.py --preview Commerce_buy
+    python test_scripts/data/load_framenet_prototypes.py --load --space sp_framenet_chk \\
+        --graph urn:vitalgraph:framenet:types [--limit 50] [--entity-protos 40]
 """
 
 import argparse
-import json
+import asyncio
+import random
 import sys
-import uuid
-from typing import Optional
+import time
+from pathlib import Path
+from typing import Dict, List, Optional
 
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO))
 
-# ---------------------------------------------------------------------------
-# FrameNet access via NLTK
-# ---------------------------------------------------------------------------
+BASE = "urn:vitalgraph:framenet"
+KG = "http://vital.ai/ontology/haley-ai-kg#"
+ENTITY_SEMTYPES = {"Sentient", "Physical_entity", "Physical_object", "Living_thing", "Human",
+                   "Artifact", "Container", "Body_part", "Animate_being", "Organization"}
+
 
 def ensure_framenet():
-    """Download FrameNet data if not already present."""
+    """FrameNet via NLTK (downloads framenet_v17 if missing)."""
     import nltk
     try:
         from nltk.corpus import framenet as fn
-        # Trigger a load to verify data is present
-        _ = fn.frames()
+        fn.frames()
         return fn
     except LookupError:
-        print("Downloading FrameNet 1.7 data...")
-        nltk.download('framenet_v17')
+        nltk.download("framenet_v17")
         from nltk.corpus import framenet as fn
         return fn
 
 
-def list_all_frames(fn):
-    """List all FrameNet frames with ID, name, and definition."""
-    frames = []
-    for frame in fn.frames():
-        frames.append({
-            "id": frame.ID,
-            "name": frame.name,
-            "definition": frame.definition,
-            "fe_count": len(frame.FE),
-            "lu_count": len(frame.lexUnit),
-        })
-    return frames
+def uri(kind: str, name: str) -> str:
+    return f"{BASE}:{kind}:{name}"
 
 
-def get_frame_elements(fn, frame_name: str):
-    """Get all frame elements (semantic roles) for a frame."""
-    frame = fn.frame(frame_name)
-    elements = []
-    for fe in frame.FE.values():
-        elements.append({
-            "name": fe.name,
-            "definition": fe.definition,
-            "coreType": getattr(fe, 'coreType', 'Unknown'),
-            "semType": str(fe.semType) if hasattr(fe, 'semType') and fe.semType else None,
-        })
-    return elements
+def slot_class(fe) -> str:
+    st = fe.semType.name if getattr(fe, "semType", None) else None
+    if st in ENTITY_SEMTYPES:
+        return KG + "KGEntitySlot"
+    if st == "Time":
+        return KG + "KGDateTimeSlot"
+    return KG + "KGTextSlot"
 
 
-def get_frame_relations(fn, frame_name: str):
-    """Get frame relations (inheritance, subframe, using, etc.)."""
-    frame = fn.frame(frame_name)
-    relations = []
-    for relation in frame.frameRelations:
-        relations.append({
-            "type": relation.type.name,
-            "superFrame": relation.superFrame.name,
-            "subFrame": relation.subFrame.name,
-        })
-    return relations
+def _clip(text: Optional[str], n: int = 400) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= n else text[: n - 1] + "…"
 
 
-def get_lexical_units(fn, frame_name: str):
-    """Get lexical units (word senses) that evoke a frame."""
-    frame = fn.frame(frame_name)
-    lus = []
-    for lu in frame.lexUnit.values():
-        lus.append({
-            "name": lu.name,
-            "definition": lu.definition,
-        })
-    return lus
+def build(fn, limit: Optional[int] = None, entity_protos: int = 0, seed: int = 7):
+    """Returns (types, frame_bundles, entity_bundles): VitalSigns objects."""
+    from ai_haley_kg_domain.model.KGFrameType import KGFrameType
+    from ai_haley_kg_domain.model.KGSlotType import KGSlotType
+    from ai_haley_kg_domain.model.KGEntityType import KGEntityType
+    from ai_haley_kg_domain.model.KGFrameProtoType import KGFrameProtoType
+    from ai_haley_kg_domain.model.KGSlotProtoType import KGSlotProtoType
+    from ai_haley_kg_domain.model.KGEntityProtoType import KGEntityProtoType
+    from ai_haley_kg_domain.model.Edge_hasKGSlotProtoType import Edge_hasKGSlotProtoType
+    from ai_haley_kg_domain.model.Edge_hasKGFrameProtoType import Edge_hasKGFrameProtoType
+    from ai_haley_kg_domain.model.Edge_hasSubKGFrameType import Edge_hasSubKGFrameType
 
-
-# ---------------------------------------------------------------------------
-# URI generation
-# ---------------------------------------------------------------------------
-
-_BASE_URI = "urn:vitalgraph:framenet"
-
-
-def _generate_uri(prefix: str, name: str) -> str:
-    """Generate a deterministic URI from prefix and name."""
-    return f"{_BASE_URI}:{prefix}:{name}"
-
-
-def _generate_edge_uri() -> str:
-    """Generate a unique edge URI."""
-    return f"{_BASE_URI}:edge:{uuid.uuid4().hex[:12]}"
-
-
-# ---------------------------------------------------------------------------
-# KG object generation — Tier 1 (Types)
-# ---------------------------------------------------------------------------
-
-_KG_NS = "http://vital.ai/ontology/haley-ai-kg#"
-_VITAL_NS = "http://vital.ai/ontology/vital-core#"
-
-
-def make_frame_type(frame) -> dict:
-    """Create a KGFrameType object from a FrameNet frame.
-
-    Includes a rich description combining the frame definition with its
-    core frame elements, suitable for vector embedding and search.
-    """
-    # Build enriched description: definition + core FEs for better embeddings
-    core_fes = [fe.name for fe in frame.FE.values()
-                if getattr(fe, 'coreType', '') == 'Core']
-    description = frame.definition
-    if core_fes:
-        description += f" Core participants: {', '.join(core_fes)}."
-
-    return {
-        "URI": _generate_uri("frame-type", frame.name),
-        "type": f"{_KG_NS}KGFrameType",
-        f"{_KG_NS}hasName": frame.name,
-        f"{_KG_NS}kGraphDescription": description,
-        f"{_KG_NS}hasKGFrameTypeExternIdentifier": str(frame.ID),
-    }
-
-
-def make_slot_type(fe_name: str, fe_definition: str,
-                   used_in_frames: Optional[list] = None) -> dict:
-    """Create a KGSlotType object from a FrameNet frame element.
-
-    Includes an enriched description noting which frames use this slot type,
-    suitable for vector embedding and search.
-    """
-    description = fe_definition
-    if used_in_frames:
-        frames_str = ', '.join(used_in_frames[:10])
-        suffix = f" (and {len(used_in_frames) - 10} more)" if len(used_in_frames) > 10 else ""
-        description += f" Used in frames: {frames_str}{suffix}."
-
-    return {
-        "URI": _generate_uri("slot-type", fe_name),
-        "type": f"{_KG_NS}KGSlotType",
-        f"{_KG_NS}hasName": fe_name,
-        f"{_KG_NS}kGraphDescription": description,
-        f"{_KG_NS}hasKGSlotTypeName": fe_name,
-        f"{_KG_NS}hasKGSlotTypeLabel": fe_name,
-        f"{_KG_NS}hasKGSlotTypeExternIdentifier": fe_name,
-    }
-
-
-def make_frame_type_hierarchy_edge(parent_frame_name: str, child_frame_name: str) -> dict:
-    """Create an Edge_hasSubKGFrameType for frame inheritance."""
-    return {
-        "URI": _generate_edge_uri(),
-        "type": f"{_KG_NS}Edge_hasSubKGFrameType",
-        f"{_VITAL_NS}hasEdgeSource": _generate_uri("frame-type", parent_frame_name),
-        f"{_VITAL_NS}hasEdgeDestination": _generate_uri("frame-type", child_frame_name),
-    }
-
-
-# ---------------------------------------------------------------------------
-# KG object generation — Tier 2 (Prototypes)
-# ---------------------------------------------------------------------------
-
-def make_frame_prototype(frame) -> dict:
-    """Create a KGFrameProtoType from a FrameNet frame."""
-    return {
-        "URI": _generate_uri("frame-proto", frame.name),
-        "type": f"{_KG_NS}KGFrameProtoType",
-        f"{_KG_NS}hasName": f"{frame.name}_Prototype",
-        f"{_KG_NS}hasKGFrameType": _generate_uri("frame-type", frame.name),
-        f"{_KG_NS}hasKGFrameTypeExternIdentifier": str(frame.ID),
-    }
-
-
-def make_slot_prototype(frame_name: str, fe_name: str) -> dict:
-    """Create a KGSlotProtoType for a frame element within a frame."""
-    return {
-        "URI": _generate_uri("slot-proto", f"{frame_name}_{fe_name}"),
-        "type": f"{_KG_NS}KGSlotProtoType",
-        f"{_KG_NS}hasName": f"{frame_name}_{fe_name}_SlotPrototype",
-        f"{_KG_NS}hasKGSlotType": _generate_uri("slot-type", fe_name),
-        f"{_KG_NS}hasKGSlotTypeExternIdentifier": fe_name,
-    }
-
-
-def make_edge_has_slot_prototype(frame_name: str, fe_name: str,
-                                  sequence: int, core_type: str) -> dict:
-    """Create an Edge_hasKGSlotProtoType linking frame proto to slot proto."""
-    role_type = "Core" if core_type == "Core" else "Non-Core"
-    return {
-        "URI": _generate_edge_uri(),
-        "type": f"{_KG_NS}Edge_hasKGSlotProtoType",
-        f"{_VITAL_NS}hasEdgeSource": _generate_uri("frame-proto", frame_name),
-        f"{_VITAL_NS}hasEdgeDestination": _generate_uri("slot-proto", f"{frame_name}_{fe_name}"),
-        f"{_KG_NS}hasKGSlotRoleSequence": sequence,
-        f"{_KG_NS}hasKGSlotRoleType": role_type,
-        f"{_KG_NS}hasKGSlotTypeExternIdentifier": fe_name,
-    }
-
-
-def make_edge_has_slot_type(frame_name: str, fe_name: str) -> dict:
-    """Create an Edge_hasKGSlotType linking slot proto to slot type."""
-    return {
-        "URI": _generate_edge_uri(),
-        "type": f"{_KG_NS}Edge_hasKGSlotType",
-        f"{_VITAL_NS}hasEdgeSource": _generate_uri("slot-proto", f"{frame_name}_{fe_name}"),
-        f"{_VITAL_NS}hasEdgeDestination": _generate_uri("slot-type", fe_name),
-        f"{_KG_NS}hasKGSlotTypeExternIdentifier": fe_name,
-    }
-
-
-def make_edge_has_frame_prototype(frame_name: str) -> dict:
-    """Create an Edge_hasKGFrameProtoType linking frame type to frame proto."""
-    return {
-        "URI": _generate_edge_uri(),
-        "type": f"{_KG_NS}Edge_hasKGFrameProtoType",
-        f"{_VITAL_NS}hasEdgeSource": _generate_uri("frame-type", frame_name),
-        f"{_VITAL_NS}hasEdgeDestination": _generate_uri("frame-proto", frame_name),
-    }
-
-
-# ---------------------------------------------------------------------------
-# Full generation pipeline
-# ---------------------------------------------------------------------------
-
-def _collect_slot_type_usage(frames) -> dict:
-    """
-    First pass: collect which frames use each FE name and the first definition
-    seen. This allows enriching slot type descriptions with usage context.
-    """
-    slot_info = {}  # fe_name -> {"definition": str, "frames": [str]}
-    for frame in frames:
-        for fe in frame.FE.values():
-            if fe.name not in slot_info:
-                slot_info[fe.name] = {
-                    "definition": fe.definition,
-                    "frames": [],
-                }
-            slot_info[fe.name]["frames"].append(frame.name)
-    return slot_info
-
-
-def generate_all_objects(fn, limit: Optional[int] = None):
-    """
-    Generate all KG Type and Prototype objects from FrameNet.
-
-    Yields dicts representing graph objects (types, prototypes, edges).
-    Fuzzylicates slot types since the same FE name (e.g. "Place", "Time")
-    appears in many frames. Enriches descriptions with cross-frame usage
-    for better vector search / semantic similarity.
-    """
-    frames = fn.frames()
+    frames = sorted(fn.frames(), key=lambda f: f.ID)
     if limit:
         frames = frames[:limit]
+    names = {f.name for f in frames}
 
-    # First pass: collect slot type usage across all frames
-    slot_info = _collect_slot_type_usage(frames)
+    # Slot types, shared by FE name: first definition / semType seen, and usage.
+    slot_info: Dict[str, dict] = {}
+    for f in frames:
+        for fe in f.FE.values():
+            si = slot_info.setdefault(fe.name, {"fe": fe, "frames": []})
+            si["frames"].append(f.name)
 
-    seen_slot_types = set()
-    stats = {
-        "frame_types": 0,
-        "slot_types": 0,
-        "frame_prototypes": 0,
-        "slot_prototypes": 0,
-        "edges_has_frame_proto": 0,
-        "edges_has_slot_proto": 0,
-        "edges_has_slot_type": 0,
-        "edges_frame_hierarchy": 0,
-    }
+    types = []
+    for fe_name, si in sorted(slot_info.items()):
+        st = KGSlotType()
+        st.URI = uri("slot-type", fe_name)
+        st.name = fe_name
+        st.kGSlotTypeName = fe_name
+        st.kGSlotTypeLabel = fe_name.replace("_", " ")
+        st.kGSlotTypeClassURI = slot_class(si["fe"])
+        used = si["frames"]
+        st.kGraphDescription = _clip(si["fe"].definition) + (
+            f" Used in frames: {', '.join(used[:10])}" + (f" and {len(used) - 10} more." if len(used) > 10 else "."))
+        types.append(st)
 
-    for frame in frames:
-        # Tier 1: KGFrameType
-        yield make_frame_type(frame)
-        stats["frame_types"] += 1
+    frame_bundles: Dict[str, List] = {}
+    for f in frames:
+        core = [fe.name for fe in f.FE.values() if fe.coreType == "Core"]
+        ft = KGFrameType()
+        ft.URI = uri("frame-type", f.name)
+        ft.name = f.name
+        ft.kGraphDescription = _clip(f.definition, 800) + (
+            f" Core participants: {', '.join(core)}." if core else "")
+        ft.kGFrameTypeExternIdentifier = str(f.ID)
+        types.append(ft)
+        for rel in f.frameRelations:
+            if rel.type.name == "Inheritance" and rel.superFrameName == f.name and rel.subFrameName in names:
+                e = Edge_hasSubKGFrameType()
+                e.URI = uri("frame-type-edge", f"{f.name}__{rel.subFrameName}")
+                e.edgeSource = ft.URI
+                e.edgeDestination = uri("frame-type", rel.subFrameName)
+                types.append(e)
 
-        # Tier 1: KGSlotType (fuzzylicated by FE name, enriched with usage)
-        for fe in frame.FE.values():
-            if fe.name not in seen_slot_types:
-                info = slot_info[fe.name]
-                yield make_slot_type(
-                    fe.name, info["definition"],
-                    used_in_frames=info["frames"]
-                )
-                seen_slot_types.add(fe.name)
-                stats["slot_types"] += 1
+        fp = KGFrameProtoType()
+        fp.URI = uri("frame-proto", f.name)
+        fp.name = f"{f.name} prototype"
+        fp.kGFrameType = ft.URI
+        fp.kGFrameTypeExternIdentifier = str(f.ID)
+        bundle = [fp]
+        fes = sorted(f.FE.values(), key=lambda fe: (fe.coreType != "Core", fe.ID))
+        for seq, fe in enumerate(fes, start=1):
+            sp = KGSlotProtoType()
+            sp.URI = uri("slot-proto", f"{f.name}_{fe.name}")
+            sp.kGSlotType = uri("slot-type", fe.name)
+            sp.kGSlotTypeExternIdentifier = fe.name
+            sp.kGraphDescription = _clip(fe.definition, 240)
+            se = Edge_hasKGSlotProtoType()
+            se.URI = uri("slot-edge", f"{f.name}_{fe.name}")
+            se.edgeSource = fp.URI
+            se.edgeDestination = sp.URI
+            se.kGSlotRoleSequence = seq
+            se.kGMinCardinality = 1 if fe.coreType == "Core" else 0
+            se.kGSlotTypeExternIdentifier = fe.name
+            bundle += [sp, se]
+        frame_bundles[f.name] = bundle
 
-        # Tier 1: Frame hierarchy edges (Inheritance relations only)
-        for relation in frame.frameRelations:
-            if relation.type.name == "Inheritance" and relation.superFrame.name == frame.name:
-                yield make_frame_type_hierarchy_edge(
-                    relation.superFrame.name, relation.subFrame.name
-                )
-                stats["edges_frame_hierarchy"] += 1
-
-        # Tier 2: KGFrameProtoType
-        yield make_frame_prototype(frame)
-        stats["frame_prototypes"] += 1
-
-        # Tier 2: Edge linking KGFrameType → KGFrameProtoType
-        yield make_edge_has_frame_prototype(frame.name)
-        stats["edges_has_frame_proto"] += 1
-
-        # Tier 2: KGSlotProtoType per FE + edges
-        sequence = 0
-        for fe in frame.FE.values():
-            sequence += 1
-            core_type = getattr(fe, 'coreType', 'Unknown')
-
-            yield make_slot_prototype(frame.name, fe.name)
-            stats["slot_prototypes"] += 1
-
-            yield make_edge_has_slot_prototype(
-                frame.name, fe.name, sequence, core_type
-            )
-            stats["edges_has_slot_proto"] += 1
-
-            yield make_edge_has_slot_type(frame.name, fe.name)
-            stats["edges_has_slot_type"] += 1
-
-    return stats
-
-
-def generate_with_stats(fn, limit: Optional[int] = None):
-    """Generate all objects and collect stats.
-
-    Two-pass: first collects slot type usage across frames for enriched
-    descriptions, then generates all objects.
-    """
-    objects = []
-    seen_slot_types = set()
-    frames = fn.frames()
-    if limit:
-        frames = frames[:limit]
-
-    # First pass: collect slot type usage for enriched descriptions
-    slot_info = _collect_slot_type_usage(frames)
-
-    stats = {
-        "frame_types": 0,
-        "slot_types": 0,
-        "frame_prototypes": 0,
-        "slot_prototypes": 0,
-        "edges_has_frame_proto": 0,
-        "edges_has_slot_proto": 0,
-        "edges_has_slot_type": 0,
-        "edges_frame_hierarchy": 0,
-        "total_objects": 0,
-    }
-
-    for frame in frames:
-        # Tier 1: KGFrameType (enriched with core FE names)
-        objects.append(make_frame_type(frame))
-        stats["frame_types"] += 1
-
-        # Tier 1: KGSlotType (fuzzylicated, enriched with frame usage)
-        for fe in frame.FE.values():
-            if fe.name not in seen_slot_types:
-                info = slot_info[fe.name]
-                objects.append(make_slot_type(
-                    fe.name, info["definition"],
-                    used_in_frames=info["frames"]
-                ))
-                seen_slot_types.add(fe.name)
-                stats["slot_types"] += 1
-
-        # Tier 1: Frame hierarchy edges
-        for relation in frame.frameRelations:
-            if relation.type.name == "Inheritance" and relation.superFrame.name == frame.name:
-                objects.append(make_frame_type_hierarchy_edge(
-                    relation.superFrame.name, relation.subFrame.name
-                ))
-                stats["edges_frame_hierarchy"] += 1
-
-        # Tier 2: KGFrameProtoType
-        objects.append(make_frame_prototype(frame))
-        stats["frame_prototypes"] += 1
-
-        # Tier 2: Edge KGFrameType → KGFrameProtoType
-        objects.append(make_edge_has_frame_prototype(frame.name))
-        stats["edges_has_frame_proto"] += 1
-
-        # Tier 2: KGSlotProtoType per FE + edges
-        sequence = 0
-        for fe in frame.FE.values():
-            sequence += 1
-            core_type = getattr(fe, 'coreType', 'Unknown')
-
-            objects.append(make_slot_prototype(frame.name, fe.name))
-            stats["slot_prototypes"] += 1
-
-            objects.append(make_edge_has_slot_prototype(
-                frame.name, fe.name, sequence, core_type
-            ))
-            stats["edges_has_slot_proto"] += 1
-
-            objects.append(make_edge_has_slot_type(frame.name, fe.name))
-            stats["edges_has_slot_type"] += 1
-
-    stats["total_objects"] = len(objects)
-    return objects, stats
+    entity_bundles: Dict[str, List] = {}
+    if entity_protos:
+        rng = random.Random(seed)
+        frame_names = sorted(frame_bundles)
+        n_types = max(1, entity_protos // 3)          # ~3 scenarios per entity type
+        for t in range(n_types):
+            et = KGEntityType()
+            et.URI = uri("entity-type", f"scenario-{t}")
+            et.name = f"Scenario type {t}"
+            et.kGraphDescription = f"Synthetic entity type {t} for the prototype scale test."
+            types.append(et)
+        for k in range(entity_protos):
+            ep = KGEntityProtoType()
+            ep.URI = uri("entity-proto", str(k))
+            ep.name = f"Scenario {k}"
+            ep.kGEntityType = uri("entity-type", f"scenario-{k % n_types}")
+            bundle = [ep]
+            for i, fname in enumerate(rng.sample(frame_names, rng.randint(3, min(8, len(frame_names))))):
+                fe = Edge_hasKGFrameProtoType()
+                fe.URI = uri("frame-edge", f"{k}_{fname}")
+                fe.edgeSource = ep.URI
+                fe.edgeDestination = uri("frame-proto", fname)
+                fe.listIndex = i
+                fe.kGMinCardinality = 0 if i else 1
+                bundle.append(fe)
+            entity_bundles[str(k)] = bundle
+    return types, frame_bundles, entity_bundles
 
 
-# ---------------------------------------------------------------------------
-# Preview helpers
-# ---------------------------------------------------------------------------
-
-def preview_frame(fn, frame_name: str):
-    """Print a detailed preview of objects generated for one frame."""
-    frame = fn.frame(frame_name)
-    print(f"\n{'='*70}")
-    print(f"Frame: {frame.name} (ID: {frame.ID})")
-    print(f"Definition: {frame.definition[:120]}...")
-    print(f"{'='*70}")
-
-    # Frame elements
-    print(f"\nFrame Elements ({len(frame.FE)}):")
-    for fe in frame.FE.values():
-        core = getattr(fe, 'coreType', '?')
-        print(f"  [{core:>10}] {fe.name}: {fe.definition[:80]}...")
-
-    # Relations
-    print(f"\nFrame Relations ({len(frame.frameRelations)}):")
-    for rel in frame.frameRelations:
-        print(f"  {rel.type.name}: {rel.superFrame.name} → {rel.subFrame.name}")
-
-    # Lexical units (first 10)
-    lus = list(frame.lexUnit.values())
-    print(f"\nLexical Units ({len(lus)}, showing first 10):")
-    for lu in lus[:10]:
-        print(f"  {lu.name}: {lu.definition[:80]}...")
-
-    # Generated objects
-    print(f"\n{'─'*70}")
-    print("Generated KG Objects:")
-    print(f"{'─'*70}")
-
-    ft = make_frame_type(frame)
-    print(f"\n  KGFrameType: {ft['URI']}")
-
-    fp = make_frame_prototype(frame)
-    print(f"  KGFrameProtoType: {fp['URI']}")
-
-    efp = make_edge_has_frame_prototype(frame.name)
-    print(f"  Edge_hasKGFrameProtoType: {efp[f'{_VITAL_NS}hasEdgeSource']} → {efp[f'{_VITAL_NS}hasEdgeDestination']}")
-
-    seq = 0
-    for fe in frame.FE.values():
-        seq += 1
-        core = getattr(fe, 'coreType', '?')
-        sp = make_slot_prototype(frame.name, fe.name)
-        print(f"\n  KGSlotProtoType [seq={seq}, role={core}]: {sp['URI']}")
-        print(f"    → KGSlotType: {_generate_uri('slot-type', fe.name)}")
+def stats(types, frame_bundles, entity_bundles) -> Dict[str, int]:
+    def count(objs, cls):
+        return sum(1 for o in objs if type(o).__name__ == cls)
+    protos = [o for b in frame_bundles.values() for o in b] + [o for b in entity_bundles.values() for o in b]
+    out = {c: count(types, c) for c in ("KGFrameType", "KGSlotType", "KGEntityType", "Edge_hasSubKGFrameType")}
+    out.update({c: count(protos, c) for c in ("KGFrameProtoType", "KGSlotProtoType", "Edge_hasKGSlotProtoType",
+                                             "KGEntityProtoType", "Edge_hasKGFrameProtoType")})
+    out["total objects"] = len(types) + len(protos)
+    return out
 
 
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
+async def load(space: str, graph: str, types, frame_bundles, entity_bundles, concurrency: int = 4):
+    from dotenv import load_dotenv
+    load_dotenv(REPO / ".env")
+    from vitalgraph.client.vitalgraph_client import VitalGraphClient
+    from vitalgraph.model.spaces_model import Space
+    c = VitalGraphClient()
+    await c.open()
+    if space not in [s.space for s in (await c.spaces.list_spaces()).spaces]:
+        await c.spaces.create_space(Space(space=space, space_name=space,
+                                          space_description="FrameNet KG types and prototypes (test data)"))
+    await c.graphs.create_graph(space, graph)
+    t0 = time.monotonic()
+    outcomes: Dict[str, int] = {}
+    for i in range(0, len(types), 200):
+        r = await c.objects.create_objects(space, graph, types[i:i + 200])
+        key = str(getattr(r.status, "value", r.status)) if r.status else ("ok" if r.is_success else "error")
+        outcomes[f"types:{key}"] = outcomes.get(f"types:{key}", 0) + 1
+    t_types = time.monotonic() - t0
+    sem = asyncio.Semaphore(concurrency)
+
+    async def upsert(kind, objs):
+        async with sem:
+            fn = c.kgprototypes.upsert_frame_prototype if kind == "frame" else c.kgprototypes.upsert_entity_prototype
+            r = await fn(space, objs, graph_id=graph)
+            key = f"{kind}:{r.status.value}"
+            outcomes[key] = outcomes.get(key, 0) + 1
+            if r.errors:
+                print(f"  {kind} {objs[0].URI}: {r.errors[:2]}")
+
+    t1 = time.monotonic()
+    await asyncio.gather(*[upsert("frame", b) for b in frame_bundles.values()])
+    t_frames = time.monotonic() - t1
+    t2 = time.monotonic()
+    await asyncio.gather(*[upsert("entity", b) for b in entity_bundles.values()])
+    t_entities = time.monotonic() - t2
+    await c.close()
+    print(f"types {t_types:.0f}s ({len(types)} objects), frame prototypes {t_frames:.0f}s "
+          f"({len(frame_bundles)}), entity prototypes {t_entities:.0f}s ({len(entity_bundles)})")
+    print("outcomes:", dict(sorted(outcomes.items())))
+
+
+def preview(fn, frame_name: str):
+    types, bundles, _ = build(fn, limit=None)
+    b = bundles.get(frame_name)
+    if not b:
+        print(f"no frame {frame_name}")
+        return
+    fp = b[0]
+    print(f"{fp.URI}  type={fp.kGFrameType}")
+    edges = sorted((o for o in b if type(o).__name__ == "Edge_hasKGSlotProtoType"), key=lambda e: int(e.kGSlotRoleSequence))
+    cls = {str(t.URI): str(t.kGSlotTypeClassURI).rsplit("#", 1)[-1] for t in types if type(t).__name__ == "KGSlotType"}
+    for e in edges:
+        sp = next(o for o in b if str(o.URI) == str(e.edgeDestination))
+        print(f"  {int(e.kGSlotRoleSequence):>2}. {str(sp.kGSlotType).rsplit(':', 1)[-1]:<22} "
+              f"min {int(e.kGMinCardinality)}  {cls.get(str(sp.kGSlotType), '?')}")
+
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Load FrameNet data as KG Type and Prototype objects"
-    )
-    parser.add_argument("--output", "-o", type=str,
-                        help="Output file path (JSON-L format)")
-    parser.add_argument("--preview", "-p", type=str,
-                        help="Preview objects for a single frame (e.g. Commerce_buy)")
-    parser.add_argument("--limit", "-l", type=int, default=None,
-                        help="Limit number of frames to process")
-    parser.add_argument("--stats", "-s", action="store_true",
-                        help="Print statistics only")
-    parser.add_argument("--list-frames", action="store_true",
-                        help="List all frame names")
-
-    args = parser.parse_args()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--limit", "-l", type=int, default=None, help="First N frames (by FrameNet id)")
+    ap.add_argument("--entity-protos", type=int, default=0, help="Synthetic entity prototypes (scenarios)")
+    ap.add_argument("--stats", "-s", action="store_true")
+    ap.add_argument("--preview", "-p", type=str)
+    ap.add_argument("--load", action="store_true", help="Load through the API (dev stack by default)")
+    ap.add_argument("--space", default="sp_framenet_chk")
+    ap.add_argument("--graph", default=f"{BASE}:types")
+    ap.add_argument("--concurrency", type=int, default=4)
+    a = ap.parse_args()
+    from vital_ai_vitalsigns.vitalsigns import VitalSigns
+    VitalSigns()
     fn = ensure_framenet()
-
-    if args.list_frames:
-        for frame in fn.frames():
-            print(f"{frame.ID:>5}  {frame.name}")
-        print(f"\nTotal: {len(fn.frames())} frames")
+    if a.preview:
+        preview(fn, a.preview)
         return
-
-    if args.preview:
-        preview_frame(fn, args.preview)
-        return
-
-    # Generate objects
-    objects, stats = generate_with_stats(fn, limit=args.limit)
-
-    # Print stats
-    print("\nFrameNet → KG Objects Statistics:")
-    print(f"  Frames processed:        {stats['frame_types']}")
-    print(f"  Unique slot types:       {stats['slot_types']}")
-    print(f"  Frame prototypes:        {stats['frame_prototypes']}")
-    print(f"  Slot prototypes:         {stats['slot_prototypes']}")
-    print(f"  Frame hierarchy edges:   {stats['edges_frame_hierarchy']}")
-    print(f"  Frame→Proto edges:       {stats['edges_has_frame_proto']}")
-    print(f"  Proto→SlotProto edges:   {stats['edges_has_slot_proto']}")
-    print(f"  SlotProto→Type edges:    {stats['edges_has_slot_type']}")
-    print(f"  ─────────────────────────────")
-    print(f"  Total objects:           {stats['total_objects']}")
-
-    if args.stats:
-        return
-
-    if args.output:
-        with open(args.output, 'w') as f:
-            for obj in objects:
-                f.write(json.dumps(obj) + "\n")
-        print(f"\nWrote {len(objects)} objects to {args.output}")
-    else:
-        # Write to stdout
-        for obj in objects:
-            print(json.dumps(obj))
+    types, frames, entities = build(fn, a.limit, a.entity_protos)
+    for k, v in stats(types, frames, entities).items():
+        print(f"  {k:<24} {v}")
+    if a.load:
+        asyncio.run(load(a.space, a.graph, types, frames, entities, a.concurrency))
 
 
 if __name__ == "__main__":

@@ -79,6 +79,47 @@ export interface KGPrototypesResponse<V = KGEntityPrototypeView | KGFramePrototy
   results: { s: string; p: string; o: string; g?: string | null }[];
 }
 
+export interface JsonQuad {
+  s: string;
+  p: string;
+  o: string;
+  g?: string | null;
+}
+
+/** Outcome of a prototype upsert or delete. Upsert: created / updated / no_op / invalid_request
+ * (`errors`, nothing written). Delete: deleted / not_found / invalid_request (`referenced_by`). */
+export interface KGPrototypeWriteResponse extends VitalGraphResponse {
+  kind: 'entity' | 'frame';
+  space_id: string;
+  graph_id: string;
+  roots: string[];
+  created_roots: string[];
+  added_count: number;
+  removed_count: number;
+  deleted_uris: string[];
+  referenced_by: string[];
+  errors: string[];
+}
+
+export interface KGPrototypeSearchHit {
+  prototype_uri: string;
+  type_uri: string;
+  type_name?: string | null;
+  score?: number | null;
+}
+
+export interface KGPrototypeSearchResponse extends VitalGraphResponse {
+  kind: 'entity' | 'frame';
+  space_id: string;
+  graph_id: string;
+  query: string;
+  /** The mode used: the one asked for, or 'name' when the space has no KG type
+   * search index (type names containing every word; hits carry no score). */
+  mode: 'hybrid' | 'fts' | 'vector' | 'name';
+  hits: KGPrototypeSearchHit[];
+  prototypes: (KGEntityPrototypeView | KGFramePrototypeView)[];
+}
+
 export interface KGPrototypeGetOptions {
   graphId?: string;
   uri?: string;
@@ -135,5 +176,79 @@ export class KGPrototypesEndpoint extends BaseEndpoint {
     };
     if (options.graphId) params.graph_id = options.graphId;
     return this.request('GET', '/api/graphs/kgprototypes', { params });
+  }
+
+  private writeParams(spaceId: string, graphId?: string): Record<string, string> {
+    const p: Record<string, string> = { space_id: spaceId };
+    if (graphId) p.graph_id = graphId;
+    return p;
+  }
+
+  /** Replace one entity prototype and its frame edges (plus any frame prototypes included, with
+   * their slots), as JSON quads. Only the difference is written; the same request twice is no_op. */
+  async upsertEntityPrototype(
+    spaceId: string,
+    quads: JsonQuad[],
+    options: { graphId?: string } = {},
+  ): Promise<KGPrototypeWriteResponse> {
+    validateRequired({ space_id: spaceId });
+    return this.request('POST', '/api/graphs/kgprototypes/entity', {
+      params: this.writeParams(spaceId, options.graphId),
+      json: { quads },
+    });
+  }
+
+  /** Replace one frame prototype with its slot edges and slot prototypes, as JSON quads. */
+  async upsertFramePrototype(
+    spaceId: string,
+    quads: JsonQuad[],
+    options: { graphId?: string } = {},
+  ): Promise<KGPrototypeWriteResponse> {
+    validateRequired({ space_id: spaceId });
+    return this.request('POST', '/api/graphs/kgprototypes/frame', {
+      params: this.writeParams(spaceId, options.graphId),
+      json: { quads },
+    });
+  }
+
+  /** Delete an entity prototype and its frame edges. Frame prototypes are never deleted with it
+   * (delete them with deleteFramePrototype). */
+  async deleteEntityPrototype(
+    spaceId: string,
+    uri: string,
+    options: { graphId?: string } = {},
+  ): Promise<KGPrototypeWriteResponse> {
+    validateRequired({ space_id: spaceId, uri });
+    const params = { ...this.writeParams(spaceId, options.graphId), uri };
+    return this.request('DELETE', '/api/graphs/kgprototypes/entity', { params });
+  }
+
+  /** Delete a frame prototype with its slots; refused while entity prototypes use it unless force. */
+  async deleteFramePrototype(
+    spaceId: string,
+    uri: string,
+    options: { graphId?: string; force?: boolean } = {},
+  ): Promise<KGPrototypeWriteResponse> {
+    validateRequired({ space_id: spaceId, uri });
+    const params = { ...this.writeParams(spaceId, options.graphId), uri,
+      force: options.force ? 'true' : 'false' };
+    return this.request('DELETE', '/api/graphs/kgprototypes/frame', { params });
+  }
+
+  /** Prototypes whose type matches `q`, best first; a type's several scenarios all appear. */
+  async searchPrototypes(
+    spaceId: string,
+    q: string,
+    options: { kind?: 'entity' | 'frame'; graphId?: string; mode?: 'hybrid' | 'fts' | 'vector';
+      limit?: number; includePrototypes?: boolean } = {},
+  ): Promise<KGPrototypeSearchResponse> {
+    validateRequired({ space_id: spaceId, q });
+    const params: Record<string, string> = {
+      space_id: spaceId, q, kind: options.kind ?? 'frame', mode: options.mode ?? 'hybrid',
+      limit: String(options.limit ?? 10),
+    };
+    if (options.graphId) params.graph_id = options.graphId;
+    if (options.includePrototypes) params.include_prototypes = 'true';
+    return this.request('GET', '/api/graphs/kgprototypes/search', { params });
   }
 }

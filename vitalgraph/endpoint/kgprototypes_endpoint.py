@@ -9,18 +9,28 @@ types graph. Reads need read access to the space. Every domain outcome is HTTP
     GET /kgprototypes/entity   uri | uri_list | entity_type_uri ; include_documentation
     GET /kgprototypes/frame    uri | uri_list | frame_type_uri  ; include_documentation
     GET /kgprototypes          kind=entity|frame, page_size, offset
+    GET /kgprototypes/search   q, kind=frame|entity, mode=hybrid|fts|vector, limit, include_prototypes
+    POST /kgprototypes/entity  body: JSON quads of one entity prototype, its frame edges,
+                               optionally its frame prototypes with their slots
+    POST /kgprototypes/frame   body: JSON quads of one frame prototype, its slot edges and slots
+    DELETE /kgprototypes/entity  uri  (the entity prototype and its frame edges; never frame prototypes)
+    DELETE /kgprototypes/frame   uri, force
+
+Writes need write access, and admin for a protected space (`sp_kg_types`).
 """
 
 import asyncio
 import logging
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
-from ..auth.role_dependencies import require_space_read
+from ..auth.role_dependencies import require_space_read, require_space_write, require_system_space_write
 from ..kg_impl.kg_backend_utils import create_backend_adapter
 from ..kg_impl.kgprototypes_read_impl import KGPrototypesReadImpl
-from ..model.kgprototypes_model import KGPrototypesResponse
+from ..model.kgprototypes_model import (KGPrototypesResponse, KGPrototypeWriteResponse,
+                                        KGPrototypeSearchResponse, KGPrototypeSearchHit)
+from ..model.quad_model import QuadRequest
 from ..model.result_status import OperationStatus
 from ..utils.db_retry import SparqlQueryFailed
 
@@ -37,6 +47,8 @@ class KGPrototypesEndpoint:
         self.auth_dependency = auth_dependency
         self.logger = logging.getLogger(f"{__name__}.KGPrototypesEndpoint")
         self.reader = KGPrototypesReadImpl()
+        from ..kg_impl.kgprototypes_write_impl import KGPrototypesWriteImpl
+        self.writer = KGPrototypesWriteImpl(space_manager)
         self.router = APIRouter()
         self._setup_routes()
 
@@ -103,12 +115,208 @@ class KGPrototypesEndpoint:
             require_space_read(current_user, space_id)
             return await self._list(space_id, graph_id, kind, page_size, offset)
 
+        @self.router.get("/kgprototypes/search", response_model=KGPrototypeSearchResponse,
+                         tags=["KG Prototypes"], summary="Search prototypes by their type",
+                         description="Prototypes whose frame or entity type matches the text (the space's "
+                                     "type search over type names and descriptions), best first.")
+        async def search_prototypes(
+            q: str = Query(..., min_length=1, description="Search text"),
+            space_id: str = Query("sp_kg_types"),
+            graph_id: Optional[str] = Query(None),
+            kind: str = Query("frame", description="'frame' or 'entity'"),
+            mode: str = Query("hybrid", description="'hybrid', 'fts' or 'vector'"),
+            limit: int = Query(10, ge=1, le=100),
+            include_prototypes: bool = Query(False, description="Also return the hits' complete views"),
+            current_user: Dict = Depends(self.auth_dependency),
+        ):
+            require_space_read(current_user, space_id)
+            return await self._search(space_id, graph_id, kind, q, mode, limit, include_prototypes)
+
+        @self.router.post("/kgprototypes/entity", response_model=KGPrototypeWriteResponse,
+                          tags=["KG Prototypes"], summary="Upsert an entity prototype",
+                          description="Replace one entity prototype and its frame edges (and any frame "
+                                      "prototypes included, with their slots) in one transaction; only the "
+                                      "difference is written. Types are never written here.")
+        async def upsert_entity_prototype(
+            space_id: str = Query("sp_kg_types"),
+            graph_id: Optional[str] = Query(None),
+            body: QuadRequest = Body(..., description="The prototype objects as JSON quads"),
+            current_user: Dict = Depends(self.auth_dependency),
+        ):
+            require_system_space_write(current_user, space_id)
+            require_space_write(current_user, space_id)
+            return await self._upsert("entity", space_id, graph_id, body.quads)
+
+        @self.router.post("/kgprototypes/frame", response_model=KGPrototypeWriteResponse,
+                          tags=["KG Prototypes"], summary="Upsert a frame prototype",
+                          description="Replace one frame prototype, its slot edges and slot prototypes in "
+                                      "one transaction; only the difference is written.")
+        async def upsert_frame_prototype(
+            space_id: str = Query("sp_kg_types"),
+            graph_id: Optional[str] = Query(None),
+            body: QuadRequest = Body(..., description="The prototype objects as JSON quads"),
+            current_user: Dict = Depends(self.auth_dependency),
+        ):
+            require_system_space_write(current_user, space_id)
+            require_space_write(current_user, space_id)
+            return await self._upsert("frame", space_id, graph_id, body.quads)
+
+        @self.router.delete("/kgprototypes/entity", response_model=KGPrototypeWriteResponse,
+                            tags=["KG Prototypes"], summary="Delete an entity prototype",
+                            description="Delete an entity prototype and its frame edges. Frame prototypes "
+                                        "are never deleted with it (they are shared; delete them through "
+                                        "/kgprototypes/frame).")
+        async def delete_entity_prototype(
+            uri: str = Query(...),
+            space_id: str = Query("sp_kg_types"),
+            graph_id: Optional[str] = Query(None),
+            current_user: Dict = Depends(self.auth_dependency),
+        ):
+            require_system_space_write(current_user, space_id)
+            require_space_write(current_user, space_id)
+            return await self._delete("entity", space_id, graph_id, uri)
+
+        @self.router.delete("/kgprototypes/frame", response_model=KGPrototypeWriteResponse,
+                            tags=["KG Prototypes"], summary="Delete a frame prototype",
+                            description="Delete a frame prototype with its slot edges and slot prototypes; "
+                                        "refused while entity prototypes use it, unless force (which unlinks them).")
+        async def delete_frame_prototype(
+            uri: str = Query(...),
+            space_id: str = Query("sp_kg_types"),
+            graph_id: Optional[str] = Query(None),
+            force: bool = Query(False),
+            current_user: Dict = Depends(self.auth_dependency),
+        ):
+            require_system_space_write(current_user, space_id)
+            require_space_write(current_user, space_id)
+            return await self._delete("frame", space_id, graph_id, uri, force=force)
+
+    @staticmethod
+    def _invalid_inside(e: BaseException):
+        """The PrototypeRequestInvalid on `e`'s chain (raised under the lock and
+        re-wrapped by the transaction helper), if any."""
+        from ..kg_impl.kgprototypes_write_impl import PrototypeRequestInvalid
+        seen = set()
+        while e is not None and id(e) not in seen:
+            seen.add(id(e))
+            if isinstance(e, PrototypeRequestInvalid):
+                return e
+            e = e.__cause__ or e.__context__
+        return None
+
+    async def _upsert(self, kind, space_id, graph_id, quads):
+        from ..kg_impl.kgprototypes_read_impl import index_by_subject
+        from ..utils.quad_format_utils import quad_list_to_graphobjects
+        from ..utils.data_format_utils import batch_graphobjects_to_quads
+        graph_id = self._graph(space_id, graph_id)
+        base = dict(kind=kind, space_id=space_id, graph_id=graph_id)
+        objs = await asyncio.to_thread(quad_list_to_graphobjects, quads) if quads else []
+        if not objs:
+            return KGPrototypeWriteResponse(status=OperationStatus.INVALID_REQUEST,
+                                            message="No objects in the request", **base)
+        # The quad form /objects writes, so stored and requested quads compare equal.
+        payload = index_by_subject([q[:3] for q in await batch_graphobjects_to_quads(objs, graph_id)])
+        backend = await self._backend(space_id)
+        if backend is None:
+            return KGPrototypeWriteResponse(status=OperationStatus.NOT_FOUND,
+                                            message=f"Space {space_id} not found", **base)
+        try:
+            plan = await self.writer.upsert(backend, space_id, graph_id, kind, payload)
+        except Exception as e:
+            invalid = self._invalid_inside(e)
+            if invalid is not None:
+                return KGPrototypeWriteResponse(status=OperationStatus.INVALID_REQUEST, errors=invalid.errors,
+                                                message=f"{len(invalid.errors)} problem(s); nothing written",
+                                                **base)
+            from .objects_endpoint import _lock_timeout_in, _LOCK_TIMEOUT_MESSAGE
+            if _lock_timeout_in(e):
+                return KGPrototypeWriteResponse(status=OperationStatus.STORE_FAILED,
+                                                message=_LOCK_TIMEOUT_MESSAGE, **base)
+            self.logger.error("kgprototypes %s upsert failed: %s", kind, e)
+            raise HTTPException(status_code=500, detail=f"Error writing prototype: {e}")
+        root = plan.roots[0] if plan.roots else None
+        if not plan.changed:
+            status = OperationStatus.NO_OP
+        elif root in plan.created_roots:
+            status = OperationStatus.CREATED
+        else:
+            status = OperationStatus.UPDATED
+        return KGPrototypeWriteResponse(status=status, roots=plan.roots, created_roots=plan.created_roots,
+                                        added_count=len(plan.add), removed_count=len(plan.remove), **base)
+
+    async def _delete(self, kind, space_id, graph_id, uri, force=False):
+        graph_id = self._graph(space_id, graph_id)
+        base = dict(kind=kind, space_id=space_id, graph_id=graph_id, roots=[uri])
+        backend = await self._backend(space_id)
+        if backend is None:
+            return KGPrototypeWriteResponse(status=OperationStatus.NOT_FOUND,
+                                            message=f"Space {space_id} not found", **base)
+        try:
+            r = await self.writer.delete(backend, space_id, graph_id, kind, uri, force=force)
+        except Exception as e:
+            from .objects_endpoint import _lock_timeout_in, _LOCK_TIMEOUT_MESSAGE
+            if _lock_timeout_in(e):
+                return KGPrototypeWriteResponse(status=OperationStatus.STORE_FAILED,
+                                                message=_LOCK_TIMEOUT_MESSAGE, **base)
+            self.logger.error("kgprototypes %s delete failed: %s", kind, e)
+            raise HTTPException(status_code=500, detail=f"Error deleting prototype: {e}")
+        if r["status"] == "not_found":
+            return KGPrototypeWriteResponse(status=OperationStatus.NOT_FOUND,
+                                            message=f"No {kind} prototype {uri} in {graph_id}", **base)
+        if r["status"] == "refused":
+            return KGPrototypeWriteResponse(
+                status=OperationStatus.INVALID_REQUEST, referenced_by=r["referenced_by"],
+                message=f"Frame prototype {uri} is used by {len(r['referenced_by'])} entity prototype(s); "
+                        f"pass force=true to unlink them and delete it", **base)
+        return KGPrototypeWriteResponse(status=OperationStatus.DELETED, deleted_uris=r["deleted"],
+                                        referenced_by=r["referenced_by"], **base)
+
+    async def _search(self, space_id, graph_id, kind, q, mode, limit, include_prototypes):
+        from ..kg_impl.kgprototypes_read_impl import SEARCH_FUNCS
+        graph_id = self._graph(space_id, graph_id)
+        base = dict(kind=kind, space_id=space_id, graph_id=graph_id, query=q, mode=mode)
+        if kind not in ("entity", "frame") or mode not in SEARCH_FUNCS:
+            return KGPrototypeSearchResponse(status=OperationStatus.INVALID_REQUEST,
+                                             message="kind must be entity|frame; mode hybrid|fts|vector", **base)
+        from ..model.kgentities_model import validate_search_text
+        err = validate_search_text(q)
+        if err:
+            return KGPrototypeSearchResponse(status=OperationStatus.INVALID_REQUEST, message=err, **base)
+        backend = await self._backend(space_id)
+        if backend is None:
+            return KGPrototypeSearchResponse(status=OperationStatus.NOT_FOUND,
+                                             message=f"Space {space_id} not found", **base)
+        try:
+            hits, used = await self.reader.search(backend, space_id, graph_id, kind, q, mode, limit)
+            note = {}
+            if used != mode:
+                base["mode"] = used
+                note["message"] = (f"Space {space_id} has no KG type search index; "
+                                   "matched type names instead")
+            views = []
+            if include_prototypes and hits:
+                views, _ = await self.reader.fetch(backend, space_id, graph_id, kind,
+                                                   [h["prototype_uri"] for h in hits])
+            return KGPrototypeSearchResponse(
+                status=OperationStatus.FOUND if hits else OperationStatus.EMPTY,
+                hits=[KGPrototypeSearchHit(**h) for h in hits], prototypes=views, **note, **base)
+        except SparqlQueryFailed as e:
+            self.logger.error("kgprototypes search failed on %s: %s", space_id, e)
+            return KGPrototypeSearchResponse(status=OperationStatus.QUERY_FAILED,
+                                             message=f"Query failed: {e.error or e}", **base)
+        except Exception as e:
+            self.logger.error("kgprototypes search failed: %s", e)
+            raise HTTPException(status_code=500, detail=f"Error searching prototypes: {e}")
+
     async def _views_response(self, kind, space_id, graph_id, views, triples, requested,
                               **extra) -> KGPrototypesResponse:
-        from vital_ai_vitalsigns.model.GraphObject import GraphObject
-        from ..utils.quad_format_utils import graphobjects_to_quad_list
-        objs = (await asyncio.to_thread(GraphObject.from_triples_list, triples)) if triples else []
-        quads = await asyncio.to_thread(graphobjects_to_quad_list, objs, graph_id) if objs else []
+        # The stored triples as JSON quads, encoded directly: no VitalSigns
+        # object round trip (which cost ~150 ms for a page of 20 frame
+        # prototypes at FrameNet scale), and exactly what is stored.
+        from ..model.quad_model import Quad
+        from ..utils.quad_format_utils import rdflib_term_to_nquads as enc
+        g = f"<{graph_id}>"
+        quads = [Quad(s=enc(s), p=enc(p), o=enc(o), g=g) for s, p, o in triples]
         found = {v.get("entity_prototype_uri") or v.get("frame_prototype_uri") for v in views}
         missing = [u for u in requested if u not in found]
         if views:
