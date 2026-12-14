@@ -32,6 +32,7 @@ import {
   HiLink,
   HiLightningBolt,
   HiEye,
+  HiTemplate,
 } from 'react-icons/hi';
 import { useAuth } from '../contexts/AuthContext';
 import GraphIcon from './icons/GraphIcon';
@@ -226,6 +227,11 @@ const Layout: React.FC = () => {
               <Link to="/kg-types" style={{display: 'block'}}>
                 <SidebarItem icon={KGTypesIcon} active={location.pathname.includes('/kg-types')} as="div">
                   KG Types
+                </SidebarItem>
+              </Link>
+              <Link to="/kg-prototypes" style={{display: 'block'}}>
+                <SidebarItem icon={HiTemplate} active={location.pathname.startsWith('/kg-prototypes')} as="div">
+                  KG Prototypes
                 </SidebarItem>
               </Link>
               <Link to="/kg-query-builder" style={{display: 'block'}}>

@@ -4,6 +4,7 @@ import { Spinner, Badge, TextInput, Button } from 'flowbite-react';
 import { HiArrowRight, HiArrowLeft, HiExternalLink, HiPlus, HiX } from 'react-icons/hi';
 import { apiService } from '../services/ApiService';
 import { shortenUri } from '../utils/QuadUtils';
+import { kgTypePath } from '../utils/KGTypeLinks';
 
 // ── Type URIs for display labels ──────────────────────────────────────
 
@@ -78,7 +79,7 @@ interface RelSectionProps {
 }
 
 const RelSection: React.FC<RelSectionProps> = ({
-  title, types, emptyLabel, edgeTypeForAdd, onAdd, onDelete,
+  title, types, emptyLabel, edgeTypeForAdd, onAdd, onDelete, spaceId,
 }) => {
   const navigate = useNavigate();
   const [showAdd, setShowAdd] = useState(false);
@@ -151,7 +152,7 @@ const RelSection: React.FC<RelSectionProps> = ({
               bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700
               text-gray-700 dark:text-gray-300 group">
               <button
-                onClick={() => navigate(`/kg-types/${encodeURIComponent(t.uri)}?mode=view`)}
+                onClick={() => navigate(kgTypePath(spaceId, t.uri))}
                 className="inline-flex items-center gap-1.5 hover:text-blue-500 transition-colors"
                 title={t.uri}
               >

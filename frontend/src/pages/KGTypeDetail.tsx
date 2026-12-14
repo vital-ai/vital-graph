@@ -6,6 +6,7 @@ import { useObjectDetail, ObjectDetailConfig, BaseRDFObject } from './AbsObjectD
 import { vgClient } from '../services/ApiService';
 import TypeRelationshipsPanel from '../components/TypeRelationshipsPanel';
 import TypeDocumentationPanel from '../components/TypeDocumentationPanel';
+import TypePrototypesPanel from '../components/TypePrototypesPanel';
 import { VisualizeInGraphButton } from '../components/VisualizeInGraphButton';
 
 const VITALTYPE_PREDICATE = 'http://vital.ai/ontology/vital-core#vitaltype';
@@ -121,6 +122,16 @@ const KGTypeDetail: React.FC = () => {
       {showRelationships && (
         <div className="mt-6">
           <TypeRelationshipsPanel
+            spaceId={hookData.spaceId!}
+            typeUri={hookData.object!.object_uri!}
+            typeVitaltype={vitaltype}
+          />
+        </div>
+      )}
+
+      {showRelationships && (
+        <div className="mt-6">
+          <TypePrototypesPanel
             spaceId={hookData.spaceId!}
             typeUri={hookData.object!.object_uri!}
             typeVitaltype={vitaltype}

@@ -28,6 +28,8 @@ const Graphs = lazy(() => import('./pages/Graphs'));
 const GraphDetail = lazy(() => import('./pages/GraphDetail'));
 const KGTypes = lazy(() => import('./pages/KGTypes'));
 const KGTypeDetail = lazy(() => import('./pages/KGTypeDetail'));
+const KGPrototypes = lazy(() => import('./pages/KGPrototypes'));
+const KGPrototypeDetail = lazy(() => import('./pages/KGPrototypeDetail'));
 const GraphObjects = lazy(() => import('./pages/GraphObjects'));
 const KGEntities = lazy(() => import('./pages/KGEntities'));
 const KGFrames = lazy(() => import('./pages/KGFrames'));
@@ -114,6 +116,8 @@ export default function App() {
               <Route path="/kg-types" element={<KGTypes />} />
               <Route path="/kg-types/new" element={<KGTypeDetail />} />
               <Route path="/kg-types/:kgTypeId" element={<KGTypeDetail />} />
+              <Route path="/kg-prototypes" element={<KGPrototypes />} />
+              <Route path="/kg-prototypes/:kind" element={<KGPrototypeDetail />} />
               <Route path="/kg-query-builder" element={<KGQueryBuilder />} />
               
               {/* Hierarchical routes */}

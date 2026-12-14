@@ -51,7 +51,7 @@ export interface ObjectDetailConfig {
   uriFieldName: string;
   icon: React.ComponentType<Record<string, unknown>>;
   graphIdRequired?: boolean; // default true; set false for endpoints that derive graph from space
-  spaceIdOverride?: string;  // hardcode spaceId instead of reading from URL params
+  spaceIdOverride?: string;  // spaceId for routes without :spaceId
 }
 
 // Custom hook for shared object detail functionality
@@ -64,7 +64,9 @@ export function useObjectDetail<T extends BaseRDFObject = BaseRDFObject>(
   const [searchParams, setSearchParams] = useSearchParams();
   const params = useParams();
   
-  const spaceId = config.spaceIdOverride || params.spaceId;
+  // A /space/:spaceId/... route names the space; the override is the default
+  // for routes without one (e.g. /kg-types/:id -> sp_kg_types).
+  const spaceId = params.spaceId || config.spaceIdOverride;
   const graphId = params.graphId;
   const objectId = params[config.paramName];
   const mode = searchParams.get('mode') || 'view';
