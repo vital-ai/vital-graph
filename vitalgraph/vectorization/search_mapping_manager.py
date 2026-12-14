@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field, asdict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from vitalgraph.db.sparql_sql.space_names import space_prefix
 
 logger = logging.getLogger(__name__)
@@ -117,7 +117,27 @@ class SearchMappingManager:
         separator: str = ". ",
         include_pred_name: bool = False,
     ) -> int:
-        """Insert a search_mapping row and return its mapping_id."""
+        """The mapping_id for (index_name, mapping_type, type_uri): a new row, or
+        the existing one (unchanged) — see `mapping_identity`."""
+        mapping_id, _ = await self.ensure_mapping(
+            index_name, mapping_type, type_uri=type_uri, enabled=enabled,
+            source_type=source_type, separator=separator, include_pred_name=include_pred_name)
+        return mapping_id
+
+    async def ensure_mapping(
+        self,
+        index_name: str,
+        mapping_type: str,
+        *,
+        type_uri: Optional[str] = None,
+        enabled: bool = True,
+        source_type: str = "default",
+        separator: str = ". ",
+        include_pred_name: bool = False,
+    ) -> Tuple[int, bool]:
+        """(mapping_id, created). An existing mapping with the same identity is
+        returned unchanged; use `update_mapping` to change it."""
+        from .mapping_identity import ensure_mapping
         sql = f"""
             INSERT INTO {self._mapping_table}
                 (mapping_type, type_uri, index_name, enabled,
@@ -125,14 +145,13 @@ class SearchMappingManager:
             VALUES ($1, $2, $3, $4, $5, $6, $7)
             RETURNING mapping_id
         """
-        mapping_id = await self.conn.fetchval(
-            sql,
-            mapping_type, type_uri, index_name, enabled,
-            source_type, separator, include_pred_name,
-        )
-        logger.info("Created search mapping %s for %s/%s (space=%s)",
-                     mapping_id, mapping_type, type_uri, self.space_id)
-        return mapping_id
+        mapping_id, created = await ensure_mapping(
+            self.conn, self._mapping_table, index_name, mapping_type, type_uri, sql,
+            (mapping_type, type_uri, index_name, enabled, source_type, separator, include_pred_name))
+        if created:
+            logger.info("Created search mapping %s for %s/%s (space=%s)",
+                        mapping_id, mapping_type, type_uri, self.space_id)
+        return mapping_id, created
 
     async def get_mapping(self, mapping_id: int) -> Optional[SearchMappingDTO]:
         """Get a single mapping with its child properties."""
@@ -235,13 +254,26 @@ class SearchMappingManager:
         source_type is still 'default', automatically upgrades it to
         'properties' so the populator uses the explicit property list.
         """
-        sql = f"""
-            INSERT INTO {self._property_table}
-                (mapping_id, property_uri, property_role, ordinal)
-            VALUES ($1, $2, $3, $4)
-            RETURNING property_id
-        """
-        pid = await self.conn.fetchval(sql, mapping_id, property_uri, property_role, ordinal)
+        pid, _ = await self.ensure_property(mapping_id, property_uri,
+                                            property_role=property_role, ordinal=ordinal)
+        return pid
+
+    async def ensure_property(
+        self,
+        mapping_id: int,
+        property_uri: str,
+        *,
+        property_role: str = "include",
+        ordinal: int = 0,
+    ) -> Tuple[int, bool]:
+        """(property_id, created). A property already on the mapping is returned
+        unchanged (the pair is unique), and the source_type upgrade below runs
+        only for a new one."""
+        from .mapping_identity import ensure_property
+        pid, created = await ensure_property(self.conn, self._property_table, mapping_id,
+                                             property_uri, property_role, ordinal)
+        if not created:
+            return pid, False
 
         # Auto-upgrade source_type when include properties are added
         if property_role == "include":
@@ -252,7 +284,7 @@ class SearchMappingManager:
                 mapping_id,
             )
 
-        return pid
+        return pid, True
 
     async def remove_property(self, property_id: int) -> bool:
         """Remove a child property row by its property_id."""

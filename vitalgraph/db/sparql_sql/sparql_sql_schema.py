@@ -221,6 +221,26 @@ _IDENT_RE = re.compile(
     r"(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?\"?(\w+)\"?")
 
 
+def mapping_key_index_sql(space_id: str) -> List[str]:
+    """Unique (index_name, mapping_type, type_uri) on the search and fuzzy mapping
+    tables, a NULL type_uri counting as one value.
+
+    That triple is a mapping's identity: search-text resolution picks ONE row per
+    triple (the lowest mapping_id, `search_text_builder.RESOLVE_SEARCH_MAPPING_SQL`)
+    and config apply matches on it. A second row was unreachable (search) or a
+    silent extra scope (fuzzy), so creates return the existing mapping instead,
+    and this index makes that hold under concurrent creates. Existing spaces:
+    `scripts/migrate_mapping_key_unique.py` (merges duplicates first).
+    """
+    p = space_prefix(space_id)
+    return [
+        f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{p}_search_mapping_key "
+        f"ON {p}_search_mapping (index_name, mapping_type, COALESCE(type_uri, ''))",
+        f"CREATE UNIQUE INDEX IF NOT EXISTS uq_{p}_fuzzy_mapping_key "
+        f"ON {p}_fuzzy_mapping (index_name, mapping_type, COALESCE(type_uri, ''))",
+    ]
+
+
 def identifiers_in(statements) -> List[str]:
     """Every table/index identifier the given DDL statements name."""
     out: List[str] = []
@@ -2174,6 +2194,9 @@ class SparqlSQLSchema:
 
             # "who are the hubs, widest first" — the only query this table has.
             f"CREATE INDEX IF NOT EXISTS idx_{space_prefix(space_id)}_entity_fanout_top ON {t['entity_fanout']} (direction, fanout DESC)",
+
+            # One search / fuzzy mapping per (index, mapping type, type URI).
+            *mapping_key_index_sql(space_id),
         ]
         # Refuse the statements that do not fit, not the whole space. One
         # over-long name used to deny every index here (`issues/196`).

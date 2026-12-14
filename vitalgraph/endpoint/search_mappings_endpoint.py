@@ -116,7 +116,7 @@ class SearchMappingsEndpoint:
         conn = await self._acquire()
         try:
             mgr = SearchMappingManager(conn, space_id)
-            mapping_id = await mgr.create_mapping(
+            mapping_id, created = await mgr.ensure_mapping(
                 index_name=body.index_name,
                 mapping_type=body.mapping_type,
                 type_uri=body.type_uri,
@@ -126,6 +126,12 @@ class SearchMappingsEndpoint:
                 include_pred_name=body.include_pred_name,
             )
             dto = await mgr.get_mapping(mapping_id)
+            if not created:
+                # One mapping per (index, mapping type, type URI): a second row would
+                # never be used. The existing one, unchanged; PUT changes it.
+                return _dto_to_out(dto, status=OperationStatus.ALREADY_EXISTS, message=(
+                    f"Search mapping {mapping_id} already exists for this index, mapping "
+                    f"type and type URI; unchanged (use PUT to change it)"))
             return _dto_to_out(dto, status=OperationStatus.CREATED)
         finally:
             await self._release(conn)
@@ -185,11 +191,19 @@ class SearchMappingsEndpoint:
                     property_role=body.property_role, ordinal=body.ordinal,
                     status=OperationStatus.NOT_FOUND, message="Mapping not found",
                 )
-            prop_id = await mgr.add_property(
+            prop_id, created = await mgr.ensure_property(
                 mapping_id, body.property_uri,
                 property_role=body.property_role,
                 ordinal=body.ordinal,
             )
+            if not created:
+                have = next(p for p in dto.properties if p.property_id == prop_id)
+                return SearchMappingPropertyOut(
+                    property_id=prop_id, mapping_id=mapping_id, property_uri=have.property_uri,
+                    property_role=have.property_role, ordinal=have.ordinal,
+                    status=OperationStatus.ALREADY_EXISTS,
+                    message="Property already on this mapping; unchanged",
+                )
             return SearchMappingPropertyOut(
                 property_id=prop_id,
                 mapping_id=mapping_id,
@@ -459,10 +473,12 @@ class SearchMappingsEndpoint:
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _dto_to_out(dto, status: OperationStatus = OperationStatus.FOUND) -> SearchMappingOut:
+def _dto_to_out(dto, status: OperationStatus = OperationStatus.FOUND,
+                message: Optional[str] = None) -> SearchMappingOut:
     """Convert a SearchMappingDTO to the Pydantic response model."""
     return SearchMappingOut(
         status=status,
+        **({"message": message} if message else {}),
         mapping_id=dto.mapping_id,
         mapping_type=dto.mapping_type,
         type_uri=dto.type_uri,

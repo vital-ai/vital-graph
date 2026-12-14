@@ -107,7 +107,7 @@ class FuzzyMappingsEndpoint:
         require_space_write(current_user, space_id)
         manager, conn = await self._get_manager(space_id)
         try:
-            mapping_id = await manager.create_mapping(
+            mapping_id, created = await manager.ensure_mapping(
                 index_name=body.index_name,
                 mapping_type=body.mapping_type,
                 type_uri=body.type_uri,
@@ -118,6 +118,12 @@ class FuzzyMappingsEndpoint:
                 phonetic_bonus=body.phonetic_bonus,
             )
             dto = await manager.get_mapping(mapping_id)
+            if not created:
+                # One mapping per (index, mapping type, type URI): the existing one,
+                # unchanged. PUT changes it.
+                return FuzzyMappingOut(**dto.to_dict(), status=OperationStatus.ALREADY_EXISTS,
+                                       message=f"Fuzzy mapping {mapping_id} already exists for this "
+                                               f"index, mapping type and type URI; unchanged (use PUT to change it)")
             note = await self._settings_note(conn, space_id, dto)
             return FuzzyMappingOut(**dto.to_dict(), status=OperationStatus.CREATED,
                                    **({"message": note} if note else {}))
@@ -179,12 +185,26 @@ class FuzzyMappingsEndpoint:
         require_space_write(current_user, space_id)
         manager, conn = await self._get_manager(space_id)
         try:
-            pid = await manager.add_property(
+            if await manager.get_mapping(mapping_id) is None:
+                return FuzzyMappingPropertyOut(
+                    property_id=0, mapping_id=mapping_id, property_uri=body.property_uri,
+                    property_role=body.property_role, ordinal=body.ordinal,
+                    status=OperationStatus.NOT_FOUND, message="Fuzzy mapping not found",
+                )
+            pid, created = await manager.ensure_property(
                 mapping_id,
                 body.property_uri,
                 property_role=body.property_role,
                 ordinal=body.ordinal,
             )
+            if not created:
+                have = next(p for p in await manager.list_properties(mapping_id) if p.property_id == pid)
+                return FuzzyMappingPropertyOut(
+                    property_id=pid, mapping_id=mapping_id, property_uri=have.property_uri,
+                    property_role=have.property_role, ordinal=have.ordinal,
+                    status=OperationStatus.ALREADY_EXISTS,
+                    message="Property already on this mapping; unchanged",
+                )
             return FuzzyMappingPropertyOut(
                 property_id=pid,
                 mapping_id=mapping_id,

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from vitalgraph.db.sparql_sql.space_names import space_prefix
 
 logger = logging.getLogger(__name__)
@@ -223,7 +223,28 @@ class FuzzyMappingManager:
         lsh_threshold: float = 0.3,
         phonetic_bonus: float = 10.0,
     ) -> int:
-        """Insert a fuzzy_mapping row and return its mapping_id."""
+        """The mapping_id for (index_name, mapping_type, type_uri): a new row, or
+        the existing one (unchanged) — see `mapping_identity`."""
+        mapping_id, _ = await self.ensure_mapping(
+            index_name, mapping_type, type_uri=type_uri, enabled=enabled, shingle_k=shingle_k,
+            num_perm=num_perm, lsh_threshold=lsh_threshold, phonetic_bonus=phonetic_bonus)
+        return mapping_id
+
+    async def ensure_mapping(
+        self,
+        index_name: str,
+        mapping_type: str,
+        *,
+        type_uri: Optional[str] = None,
+        enabled: bool = True,
+        shingle_k: int = 3,
+        num_perm: int = 64,
+        lsh_threshold: float = 0.3,
+        phonetic_bonus: float = 10.0,
+    ) -> Tuple[int, bool]:
+        """(mapping_id, created). An existing mapping with the same identity is
+        returned unchanged; use `update_mapping` to change it."""
+        from .mapping_identity import ensure_mapping
         sql = f"""
             INSERT INTO {self._mapping_table}
                 (mapping_type, type_uri, index_name, enabled,
@@ -231,14 +252,13 @@ class FuzzyMappingManager:
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
             RETURNING mapping_id
         """
-        mapping_id = await self.conn.fetchval(
-            sql,
-            mapping_type, type_uri, index_name, enabled,
-            shingle_k, num_perm, lsh_threshold, phonetic_bonus,
-        )
-        logger.info("Created fuzzy mapping %s for %s/%s (space=%s)",
-                     mapping_id, mapping_type, type_uri, self.space_id)
-        return mapping_id
+        mapping_id, created = await ensure_mapping(
+            self.conn, self._mapping_table, index_name, mapping_type, type_uri, sql,
+            (mapping_type, type_uri, index_name, enabled, shingle_k, num_perm, lsh_threshold, phonetic_bonus))
+        if created:
+            logger.info("Created fuzzy mapping %s for %s/%s (space=%s)",
+                        mapping_id, mapping_type, type_uri, self.space_id)
+        return mapping_id, created
 
     async def get_mapping(self, mapping_id: int) -> Optional[FuzzyMappingDTO]:
         """Get a single mapping with its child properties."""
@@ -322,14 +342,24 @@ class FuzzyMappingManager:
         property_role: str = "include",
         ordinal: int = 0,
     ) -> int:
-        """Add a child property row. Returns the property_id."""
-        sql = f"""
-            INSERT INTO {self._property_table}
-                (mapping_id, property_uri, property_role, ordinal)
-            VALUES ($1, $2, $3, $4)
-            RETURNING property_id
-        """
-        return await self.conn.fetchval(sql, mapping_id, property_uri, property_role, ordinal)
+        """Add a child property row. Returns the property_id (the existing one
+        when the property is already on the mapping)."""
+        pid, _ = await self.ensure_property(mapping_id, property_uri,
+                                            property_role=property_role, ordinal=ordinal)
+        return pid
+
+    async def ensure_property(
+        self,
+        mapping_id: int,
+        property_uri: str,
+        *,
+        property_role: str = "include",
+        ordinal: int = 0,
+    ) -> Tuple[int, bool]:
+        """(property_id, created); an existing one is returned unchanged."""
+        from .mapping_identity import ensure_property
+        return await ensure_property(self.conn, self._property_table, mapping_id,
+                                     property_uri, property_role, ordinal)
 
     async def remove_property(self, property_id: int) -> bool:
         """Remove a child property row by its property_id."""
