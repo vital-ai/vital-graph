@@ -151,7 +151,7 @@ def _sparql_string(text: str) -> str:
     return '"' + text.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ") + '"'
 
 
-def search_query(graph_id: str, kind: str, text: str, mode: str = "hybrid", limit: int = 10,
+def search_query(graph_id: str, kind: str, text: str, mode: str = "hybrid", limit: Optional[int] = 10,
                  index: str = "kgtype_default", alpha: float = 0.5) -> str:
     """Prototypes whose TYPE matches `text`, best first (prototype plan §4).
 
@@ -173,7 +173,7 @@ SELECT ?proto ?type ?name ?score WHERE {{
     ?proto <{prop}> ?type .
     ?proto vc:vitaltype <{proto_cls}> .
   }}
-}} ORDER BY DESC(?score) ?proto LIMIT {int(limit)}"""
+}} ORDER BY DESC(?score) ?proto{f" LIMIT {int(limit)}" if limit is not None else ""}"""
 
 
 def name_search_query(graph_id: str, kind: str, text: str, limit: int = 10) -> str:
@@ -480,7 +480,15 @@ class KGPrototypesReadImpl:
         triples_sql = _TRIPLES_SQL.format(quad=t["rdf_quad"], term=t["term"], datatype=t["datatype"])
         triples: Triples = []
 
-        async with pool.acquire() as conn:
+        async with pool.acquire() as conn, conn.transaction():
+            # CUSTOM PLANS for every statement here (`issues/309`): asyncpg
+            # prepares them, and after five runs PostgreSQL may switch to a
+            # generic plan that cannot see the size of the uuid array. Measured
+            # at FrameNet scale, the slot-edge lookup for a page of 20 frames went
+            # from ~4 ms to ~18 ms on every call from the sixth on; custom-planned
+            # it stays ~4-5 ms, and planning each costs well under a millisecond.
+            await conn.execute("SET LOCAL plan_cache_mode = force_custom_plan")
+
             async def edges(sources, edge_cls):
                 if not sources:
                     return [], []
@@ -564,6 +572,17 @@ class KGPrototypesReadImpl:
         if not await self.has_type_search(backend, space_id, mode):
             rows = await self._select(backend, space_id, name_search_query(graph_id, kind, text, limit))
             mode = "name"
+        elif mode == "hybrid":
+            # Every candidate, then the type-name term (as hybrid type search
+            # ranks: `kgtype_name_match`), then the limit.
+            from .kgtype_name_match import NAME_WEIGHT, name_match
+            rows = await self._select(backend, space_id, search_query(graph_id, kind, text, mode, None))
+            for r in rows:
+                if "score" in r:
+                    r["score"] = {"value": float(r["score"]["value"])
+                                  + NAME_WEIGHT * name_match(text, r.get("name", {}).get("value", ""))}
+            rows.sort(key=lambda r: (-float(r.get("score", {}).get("value", 0)), r.get("proto", {}).get("value", "")))
+            rows = rows[:limit]
         else:
             rows = await self._select(backend, space_id, search_query(graph_id, kind, text, mode, limit))
         return [{"prototype_uri": r["proto"]["value"], "type_uri": r["type"]["value"],

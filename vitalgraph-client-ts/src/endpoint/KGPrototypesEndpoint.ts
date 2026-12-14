@@ -127,6 +127,8 @@ export interface KGPrototypeGetOptions {
   /** entity_type_uri or frame_type_uri, by method. */
   typeUri?: string;
   includeDocumentation?: boolean;
+  /** false: omit the stored quads (`results`), views only, a much smaller response. Default true. */
+  includeResults?: boolean;
 }
 
 export class KGPrototypesEndpoint extends BaseEndpoint {
@@ -137,6 +139,7 @@ export class KGPrototypesEndpoint extends BaseEndpoint {
     if (o.uriList && o.uriList.length) p.uri_list = o.uriList.join(',');
     if (o.typeUri) p[typeKey] = o.typeUri;
     if (o.includeDocumentation) p.include_documentation = 'true';
+    if (o.includeResults === false) p.include_results = 'false';
     return p;
   }
 
@@ -165,7 +168,9 @@ export class KGPrototypesEndpoint extends BaseEndpoint {
   /** A page of entity or frame prototypes, each complete. */
   async listPrototypes(
     spaceId: string = 'sp_kg_types',
-    options: { kind?: 'entity' | 'frame'; graphId?: string; pageSize?: number; offset?: number } = {},
+    options: { kind?: 'entity' | 'frame'; graphId?: string; pageSize?: number; offset?: number;
+               /** false: views only (no stored quads), a much smaller response. Default true. */
+               includeResults?: boolean } = {},
   ): Promise<KGPrototypesResponse> {
     validateRequired({ space_id: spaceId });
     const params: Record<string, string> = {
@@ -175,6 +180,7 @@ export class KGPrototypesEndpoint extends BaseEndpoint {
       offset: String(options.offset ?? 0),
     };
     if (options.graphId) params.graph_id = options.graphId;
+    if (options.includeResults === false) params.include_results = 'false';
     return this.request('GET', '/api/graphs/kgprototypes', { params });
   }
 

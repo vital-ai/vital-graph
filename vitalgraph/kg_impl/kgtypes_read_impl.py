@@ -682,6 +682,17 @@ ORDER BY DESC(?score)
         all_bindings = self._extract_bindings(results)
         total_count = len(all_bindings)
 
+        # HYBRID ranks a type up by how much of its NAME the query uses
+        # (`kgtype_name_match`): on a labelled FrameNet set this took MRR from
+        # 0.61 to 0.75 ("killing someone" -> Killing, rank 11 -> 1). The
+        # returned score includes it. Pure vector / FTS modes are unchanged.
+        if search_mode == "hybrid":
+            from .kgtype_name_match import NAME_WEIGHT, name_match
+            for b in all_bindings:
+                base = float(b.get('score', {}).get('value', 0))
+                b['score'] = {'value': base + NAME_WEIGHT * name_match(query, b.get('name', {}).get('value', ''))}
+            all_bindings.sort(key=lambda b: -b['score']['value'])
+
         # Results are already sorted by score DESC from SPARQL
         # Paginate in Python
         page_bindings = all_bindings[offset:offset + limit]

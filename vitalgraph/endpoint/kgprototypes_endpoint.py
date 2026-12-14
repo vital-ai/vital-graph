@@ -78,11 +78,14 @@ class KGPrototypesEndpoint:
             uri_list: Optional[str] = Query(None, description="Comma-separated entity prototype URIs"),
             entity_type_uri: Optional[str] = Query(None, description="Entity type URI: its prototype(s)"),
             include_documentation: bool = Query(False, description="Add the entity type's guide text"),
+            include_results: bool = Query(True, description="Also return the stored objects as JSON quads "
+                                                    "(`results`; an editor needs them). False: views only, "
+                                                    "a much smaller response"),
             current_user: Dict = Depends(self.auth_dependency),
         ):
             require_space_read(current_user, space_id)
             return await self._get("entity", space_id, graph_id, uri, uri_list, entity_type_uri,
-                                   include_documentation)
+                                   include_documentation, include_results)
 
         @self.router.get("/kgprototypes/frame", response_model=KGPrototypesResponse,
                          tags=["KG Prototypes"], summary="Get frame prototypes",
@@ -95,11 +98,14 @@ class KGPrototypesEndpoint:
             uri_list: Optional[str] = Query(None, description="Comma-separated frame prototype URIs"),
             frame_type_uri: Optional[str] = Query(None, description="Frame type URI: its prototype(s)"),
             include_documentation: bool = Query(False, description="Add the frame type's guide text"),
+            include_results: bool = Query(True, description="Also return the stored objects as JSON quads "
+                                                    "(`results`; an editor needs them). False: views only, "
+                                                    "a much smaller response"),
             current_user: Dict = Depends(self.auth_dependency),
         ):
             require_space_read(current_user, space_id)
             return await self._get("frame", space_id, graph_id, uri, uri_list, frame_type_uri,
-                                   include_documentation)
+                                   include_documentation, include_results)
 
         @self.router.get("/kgprototypes", response_model=KGPrototypesResponse,
                          tags=["KG Prototypes"], summary="List prototypes",
@@ -110,10 +116,13 @@ class KGPrototypesEndpoint:
             kind: str = Query("entity", description="'entity' or 'frame'"),
             page_size: int = Query(20, ge=1, le=100),
             offset: int = Query(0, ge=0),
+            include_results: bool = Query(True, description="Also return the stored objects as JSON quads "
+                                                    "(`results`; an editor needs them). False: views only, "
+                                                    "a much smaller response"),
             current_user: Dict = Depends(self.auth_dependency),
         ):
             require_space_read(current_user, space_id)
-            return await self._list(space_id, graph_id, kind, page_size, offset)
+            return await self._list(space_id, graph_id, kind, page_size, offset, include_results)
 
         @self.router.get("/kgprototypes/search", response_model=KGPrototypeSearchResponse,
                          tags=["KG Prototypes"], summary="Search prototypes by their type",
@@ -328,7 +337,8 @@ class KGPrototypesEndpoint:
             prototypes=views, missing_uris=missing, results=quads,
             total_count=extra.pop("total_count", len(views)), **extra)
 
-    async def _get(self, kind, space_id, graph_id, uri, uri_list, type_uri, include_documentation):
+    async def _get(self, kind, space_id, graph_id, uri, uri_list, type_uri, include_documentation,
+                   include_results=True):
         graph_id = self._graph(space_id, graph_id)
         chosen = [x for x in (uri, uri_list, type_uri) if x]
         if len(chosen) != 1:
@@ -349,7 +359,8 @@ class KGPrototypesEndpoint:
                 uris = await self.reader.resolve_by_type(backend, space_id, graph_id, kind, _split(type_uri))
             views, triples = await self.reader.fetch(backend, space_id, graph_id, kind, uris,
                                                      include_documentation=include_documentation)
-            resp = await self._views_response(kind, space_id, graph_id, views, triples,
+            resp = await self._views_response(kind, space_id, graph_id, views,
+                                              triples if include_results else [],
                                               [] if type_uri else uris)
             if type_uri and not views:
                 resp.status = OperationStatus.NOT_FOUND
@@ -363,7 +374,7 @@ class KGPrototypesEndpoint:
             self.logger.error("kgprototypes %s get failed: %s", kind, e)
             raise HTTPException(status_code=500, detail=f"Error reading prototypes: {e}")
 
-    async def _list(self, space_id, graph_id, kind, page_size, offset):
+    async def _list(self, space_id, graph_id, kind, page_size, offset, include_results=True):
         graph_id = self._graph(space_id, graph_id)
         if kind not in ("entity", "frame"):
             return KGPrototypesResponse(status=OperationStatus.INVALID_REQUEST, kind=kind,
@@ -377,7 +388,7 @@ class KGPrototypesEndpoint:
             uris, total = await self.reader.list(backend, space_id, graph_id, kind, page_size, offset)
             views, triples = await self.reader.fetch(backend, space_id, graph_id, kind, uris)
             return await self._views_response(
-                kind, space_id, graph_id, views, triples, [],
+                kind, space_id, graph_id, views, triples if include_results else [], [],
                 total_count=total, page_size=page_size, offset=offset,
                 has_more=offset + len(uris) < total)
         except SparqlQueryFailed as e:

@@ -23,7 +23,8 @@ class KGPrototypesEndpoint(BaseEndpoint):
         return f"{self._get_server_url().rstrip('/')}/api/graphs/kgprototypes{path}"
 
     @staticmethod
-    def _params(space_id, graph_id, uri, uri_list, type_key, type_uri, include_documentation):
+    def _params(space_id, graph_id, uri, uri_list, type_key, type_uri, include_documentation,
+                include_results=True):
         params = {"space_id": space_id}
         if graph_id:
             params["graph_id"] = graph_id
@@ -35,6 +36,8 @@ class KGPrototypesEndpoint(BaseEndpoint):
             params[type_key] = type_uri
         if include_documentation:
             params["include_documentation"] = "true"
+        if not include_results:
+            params["include_results"] = "false"
         return params
 
     async def get_entity_prototypes(self, space_id: str = "sp_kg_types", *,
@@ -42,7 +45,8 @@ class KGPrototypesEndpoint(BaseEndpoint):
                                     uri_list: Optional[List[str]] = None,
                                     entity_type_uri: Optional[str] = None,
                                     graph_id: Optional[str] = None,
-                                    include_documentation: bool = False) -> KGPrototypesResponse:
+                                    include_documentation: bool = False,
+                                    include_results: bool = True) -> KGPrototypesResponse:
         """Entity prototypes, complete and ordered. Give exactly one of
         `uri`, `uri_list`, `entity_type_uri`."""
         self._check_connection()
@@ -50,7 +54,7 @@ class KGPrototypesEndpoint(BaseEndpoint):
         return await self._make_typed_request(
             "GET", self._url("/entity"), KGPrototypesResponse,
             params=self._params(space_id, graph_id, uri, uri_list, "entity_type_uri",
-                                entity_type_uri, include_documentation),
+                                entity_type_uri, include_documentation, include_results),
             idempotent=True)
 
     async def get_frame_prototypes(self, space_id: str = "sp_kg_types", *,
@@ -58,7 +62,8 @@ class KGPrototypesEndpoint(BaseEndpoint):
                                    uri_list: Optional[List[str]] = None,
                                    frame_type_uri: Optional[str] = None,
                                    graph_id: Optional[str] = None,
-                                   include_documentation: bool = False) -> KGPrototypesResponse:
+                                   include_documentation: bool = False,
+                                   include_results: bool = True) -> KGPrototypesResponse:
         """Frame prototypes with their slots, ordered. Give exactly one of
         `uri`, `uri_list`, `frame_type_uri`."""
         self._check_connection()
@@ -66,18 +71,21 @@ class KGPrototypesEndpoint(BaseEndpoint):
         return await self._make_typed_request(
             "GET", self._url("/frame"), KGPrototypesResponse,
             params=self._params(space_id, graph_id, uri, uri_list, "frame_type_uri",
-                                frame_type_uri, include_documentation),
+                                frame_type_uri, include_documentation, include_results),
             idempotent=True)
 
     async def list_prototypes(self, space_id: str = "sp_kg_types", *, kind: str = "entity",
                               graph_id: Optional[str] = None, page_size: int = 20,
-                              offset: int = 0) -> KGPrototypesResponse:
-        """A page of entity or frame prototypes, each complete."""
+                              offset: int = 0, include_results: bool = True) -> KGPrototypesResponse:
+        """A page of entity or frame prototypes, each complete. `include_results=False`
+        omits the stored quads (`results`): views only, a much smaller response."""
         self._check_connection()
         validate_required_params(space_id=space_id)
         params = {"space_id": space_id, "kind": kind, "page_size": page_size, "offset": offset}
         if graph_id:
             params["graph_id"] = graph_id
+        if not include_results:
+            params["include_results"] = "false"
         return await self._make_typed_request("GET", self._url(), KGPrototypesResponse,
                                               params=params, idempotent=True)
 
