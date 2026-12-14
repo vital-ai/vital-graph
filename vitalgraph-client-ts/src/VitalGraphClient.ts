@@ -23,6 +23,7 @@ import { AdminEndpoint } from './endpoint/AdminEndpoint.js';
 import { ProcessEndpoint } from './endpoint/ProcessEndpoint.js';
 import { FuzzyMappingsEndpoint } from './endpoint/FuzzyMappingsEndpoint.js';
 import { VectorIndexesEndpoint } from './endpoint/VectorIndexesEndpoint.js';
+import { KGPrototypesEndpoint } from './endpoint/KGPrototypesEndpoint.js';
 import { SearchMappingsEndpoint } from './endpoint/SearchMappingsEndpoint.js';
 import { FtsIndexesEndpoint } from './endpoint/FtsIndexesEndpoint.js';
 import { GeoConfigEndpoint } from './endpoint/GeoConfigEndpoint.js';
@@ -64,6 +65,7 @@ export class VitalGraphClient {
   readonly processes: ProcessEndpoint;
   readonly fuzzyMappings: FuzzyMappingsEndpoint;
   readonly vectorIndexes: VectorIndexesEndpoint;
+  readonly kgprototypes: KGPrototypesEndpoint;
   readonly searchMappings: SearchMappingsEndpoint;
   readonly ftsIndexes: FtsIndexesEndpoint;
   readonly geoConfig: GeoConfigEndpoint;
@@ -96,6 +98,7 @@ export class VitalGraphClient {
     this.processes = new ProcessEndpoint(this);
     this.fuzzyMappings = new FuzzyMappingsEndpoint(this);
     this.vectorIndexes = new VectorIndexesEndpoint(this);
+    this.kgprototypes = new KGPrototypesEndpoint(this);
     this.searchMappings = new SearchMappingsEndpoint(this);
     this.ftsIndexes = new FtsIndexesEndpoint(this);
     this.geoConfig = new GeoConfigEndpoint(this);

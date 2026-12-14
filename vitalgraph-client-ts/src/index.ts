@@ -49,6 +49,15 @@ export { ProcessEndpoint } from './endpoint/ProcessEndpoint.js';
 export { FuzzyMappingsEndpoint } from './endpoint/FuzzyMappingsEndpoint.js';
 export type { FuzzyMapping, FuzzyMappingProperty, FuzzyMappingResponse, FuzzyMappingsListResponse } from './endpoint/FuzzyMappingsEndpoint.js';
 export { VectorIndexesEndpoint } from './endpoint/VectorIndexesEndpoint.js';
+export { KGPrototypesEndpoint } from './endpoint/KGPrototypesEndpoint.js';
+export type {
+  KGPrototypesResponse,
+  KGEntityPrototypeView,
+  KGFramePrototypeView,
+  KGSlotPrototypeView,
+  KGPrototypeTypeRef,
+  KGPrototypeGetOptions,
+} from './endpoint/KGPrototypesEndpoint.js';
 export { SearchMappingsEndpoint } from './endpoint/SearchMappingsEndpoint.js';
 export type {
   SearchMapping, SearchMappingProperty,

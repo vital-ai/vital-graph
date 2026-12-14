@@ -32,6 +32,7 @@ describe('VitalGraphClient', () => {
       expect(client.admin).toBeDefined();
       expect(client.processes).toBeDefined();
       expect(client.vectorIndexes).toBeDefined();
+      expect(client.kgprototypes).toBeDefined();
       expect(client.geoConfig).toBeDefined();
       expect(client.geoPoints).toBeDefined();
     });

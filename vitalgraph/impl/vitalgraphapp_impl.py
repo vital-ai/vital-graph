@@ -1253,6 +1253,7 @@ class VitalGraphAppImpl:
         # Import graph data endpoint routers
         from vitalgraph.endpoint.triples_endpoint import create_triples_router
         from vitalgraph.endpoint.kgtypes_endpoint import create_kgtypes_router
+        from vitalgraph.endpoint.kgprototypes_endpoint import create_kgprototypes_router
         from vitalgraph.endpoint.objects_endpoint import create_objects_router
         from vitalgraph.endpoint.kgentities_endpoint import create_kgentities_router
         from vitalgraph.endpoint.kgframes_endpoint import create_kgframes_router
@@ -1264,6 +1265,7 @@ class VitalGraphAppImpl:
         # Create routers with space manager and auth dependency
         triples_router = create_triples_router(self.space_manager, self.get_current_user)
         kgtypes_router = create_kgtypes_router(self.space_manager, self.get_current_user)
+        kgprototypes_router = create_kgprototypes_router(self.space_manager, self.get_current_user)
         objects_router = create_objects_router(self.space_manager, self.get_current_user)
         kgentities_router = create_kgentities_router(self.space_manager, self.get_current_user)
         kgframes_router = create_kgframes_router(self.space_manager, self.get_current_user)
@@ -1275,6 +1277,7 @@ class VitalGraphAppImpl:
         # Include routers in the FastAPI app  
         self._include_space_router(triples_router, prefix="/api/graphs")
         self._include_space_router(kgtypes_router, prefix="/api/graphs")
+        self._include_space_router(kgprototypes_router, prefix="/api/graphs")
         self._include_space_router(objects_router, prefix="/api/graphs")
         self._include_space_router(kgentities_router, prefix="/api/graphs")
         self._include_space_router(kgframes_router, prefix="/api/graphs")

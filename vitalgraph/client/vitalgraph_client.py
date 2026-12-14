@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .config.client_config_loader import VitalGraphClientConfig, ClientConfigurationError
 from .endpoint.kgtypes_endpoint import KGTypesEndpoint
+from .endpoint.kgprototypes_endpoint import KGPrototypesEndpoint
 from .endpoint.kgframes_endpoint import KGFramesEndpoint
 from .endpoint.kgentities_endpoint import KGEntitiesEndpoint
 from .endpoint.kgrelations_endpoint import KGRelationsEndpoint
@@ -201,6 +202,7 @@ class VitalGraphClient(VitalGraphClientInterface):
 
         # Initialize endpoint handlers
         self.kgtypes = KGTypesEndpoint(self)
+        self.kgprototypes = KGPrototypesEndpoint(self)
         self.kgframes = KGFramesEndpoint(self)
         self.kgentities = KGEntitiesEndpoint(self)
         self.kgrelations = KGRelationsEndpoint(self)
