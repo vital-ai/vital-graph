@@ -197,8 +197,10 @@ class ObjectsEndpoint(BaseEndpoint):
                 ObjectCreateResponse,
                 status_code=200,
                 status=response_data.get('status'),
-                message=f"Created {created_count} objects",
-                created=True,
+                # The server's message and count: an HTTP 200 can be
+                # ALREADY_EXISTS / STORE_FAILED, which created nothing.
+                message=response_data.get('message') or f"Created {created_count} objects",
+                created=created_count > 0,
                 created_count=created_count,
                 created_uris=created_uris
             )

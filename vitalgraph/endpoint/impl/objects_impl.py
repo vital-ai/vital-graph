@@ -41,6 +41,39 @@ def _groupings(quads) -> set:
     return {str(q[2]) for q in quads if str(q[1]) == HAS_KG_GRAPH_URI}
 
 
+_VC = "http://vital.ai/ontology/vital-core#"
+_KG = "http://vital.ai/ontology/haley-ai-kg#"
+_VITALTYPE, _EDGE_SOURCE, _EDGE_DEST = _VC + "vitaltype", _VC + "hasEdgeSource", _VC + "hasEdgeDestination"
+_PROTO_ROOTS = {_KG + "KGEntityProtoType", _KG + "KGFrameProtoType"}
+_PROTO_EDGES = {_KG + "Edge_hasKGFrameProtoType", _KG + "Edge_hasKGSlotProtoType"}
+_SLOT_PROTO = _KG + "KGSlotProtoType"
+
+
+def _prototype_roots(quads):
+    """The KG prototype roots these quads' subjects belong to, as the prototype
+    API defines ownership (`kgprototypes_write_impl`): an entity or frame
+    prototype is its own root; a frame edge belongs to its entity prototype and
+    a slot edge to its frame prototype (each edge's source); a slot prototype to
+    the frame prototype whose slot edge points at it.
+
+    Returns (roots, slot prototypes whose owning edge is not in `quads`)."""
+    types, source, dest = {}, {}, {}
+    for q in quads:
+        s, p = str(q[0]), str(q[1])
+        if p == _VITALTYPE:
+            types.setdefault(s, set()).add(str(q[2]))
+        elif p == _EDGE_SOURCE:
+            source[s] = str(q[2])
+        elif p == _EDGE_DEST:
+            dest[s] = str(q[2])
+    roots = {s for s, ts in types.items() if ts & _PROTO_ROOTS}
+    roots |= {source[s] for s, ts in types.items() if ts & _PROTO_EDGES and s in source}
+    owned_via_edge = {dest[s] for s, ts in types.items()
+                      if _KG + "Edge_hasKGSlotProtoType" in ts and s in dest}
+    slot_protos = {s for s, ts in types.items() if _SLOT_PROTO in ts}
+    return roots, slot_protos - owned_via_edge
+
+
 class _Regrouped(ImplConflictError):
     """Under the lock, a subject belonged to an entity that was not locked.
 
@@ -96,6 +129,24 @@ class ObjectsImpl:
             self.logger.warning(f"Failed to validate vitaltype {vitaltype_uri}: {e}")
             return False
     
+    async def _prototype_lock_keys(self, space_id: str, graph_id: str, quads) -> set:
+        """Lock keys that make a `/objects` write to KG prototype objects take
+        the same entity lock as the prototype API (`/kgprototypes`), so the two
+        serialize instead of interleaving inside one prototype. Empty for any
+        other objects. A slot prototype sent without its slot edge is resolved
+        to its owner in the graph (one query)."""
+        roots, unresolved = _prototype_roots(quads)
+        if unresolved:
+            from ...kg_impl.kg_backend_utils import create_backend_adapter
+            from ...kg_impl.kgprototypes_write_impl import slot_owner_query
+            from ...kg_impl.kgtypes_read_impl import KGTypesReadProcessor
+            record = await self.space_manager.get_space_or_load(space_id)
+            backend = create_backend_adapter(record.space_impl.get_db_space_impl())
+            rows = KGTypesReadProcessor._extract_bindings(await backend.execute_sparql_query(
+                space_id, slot_owner_query(graph_id, sorted(unresolved))))
+            roots |= {r["fp"]["value"] for r in rows if "fp" in r}
+        return roots
+
     async def delete_objects(self, space_id: str, object_uris: List[str], graph_id: str) -> int:
         """
         Delete multiple objects with proper transaction management.
@@ -120,25 +171,51 @@ class ObjectsImpl:
                 self.logger.warning("No objects found for deletion")
                 return 0
             
+            # Prototype objects take their prototype's lock, as the prototype
+            # API does; the quads are then re-read under it (what was read
+            # above may have been replaced meanwhile). Other objects: unchanged.
+            proto_keys = await self._prototype_lock_keys(space_id, graph_id, existing_quads)
+
             # Step 2: Execute batch deletion in transaction
-            async def delete_operation(transaction):
-                from .impl_utils import get_db_space_impl
-                db_space_impl = await get_db_space_impl(self.space_manager, space_id)
-                
-                removed_count = await db_space_impl.db_ops.remove_rdf_quads_batch(
-                    space_id, existing_quads, auto_commit=False, transaction=transaction
-                )
-                
-                # Count unique subjects deleted
-                deleted_subjects = set(str(quad[0]) for quad in existing_quads)
-                deleted_count = len(deleted_subjects)
-                
-                self.logger.info(f"Deleted {deleted_count} objects: removed {removed_count} quads")
-                return deleted_count
-            
-            result = await execute_with_transaction(
-                self.space_manager, space_id, delete_operation
-            )
+            for attempt in range(_REGROUP_RETRIES + 1):
+                lock_set = set(proto_keys)
+
+                async def delete_operation(transaction):
+                    from .impl_utils import get_db_space_impl
+                    db_space_impl = await get_db_space_impl(self.space_manager, space_id)
+                    quads = existing_quads
+                    if lock_set:
+                        from ...db.sparql_sql.entity_lock import lock_entities
+                        await lock_entities(transaction.connection, lock_set)
+                        quads = await get_existing_quads_for_uris(
+                            self.space_manager, space_id, graph_id, object_uris)
+                        now = await self._prototype_lock_keys(space_id, graph_id, quads)
+                        if not now <= lock_set:
+                            raise _Regrouped(now)
+                    if not quads:
+                        return 0
+
+                    removed_count = await db_space_impl.db_ops.remove_rdf_quads_batch(
+                        space_id, quads, auto_commit=False, transaction=transaction
+                    )
+
+                    # Count unique subjects deleted
+                    deleted_subjects = set(str(quad[0]) for quad in quads)
+                    deleted_count = len(deleted_subjects)
+
+                    self.logger.info(f"Deleted {deleted_count} objects: removed {removed_count} quads")
+                    return deleted_count
+
+                try:
+                    result = await execute_with_transaction(
+                        self.space_manager, space_id, delete_operation
+                    )
+                    break
+                except _Regrouped as e:
+                    proto_keys = set(proto_keys) | e.groups
+            else:
+                raise ImplValidationError(
+                    "Objects changed prototype while being deleted; not deleted")
             
             self.logger.info(f"Successfully deleted {result} objects")
             return result
@@ -267,7 +344,7 @@ class ObjectsImpl:
             # Step 1: Extract URIs and check for conflicts
             subject_uris = [str(obj.URI) for obj in graph_objects]
             conflicts = await batch_check_subject_uri_conflicts(
-                self.space_manager, space_id, subject_uris
+                self.space_manager, space_id, subject_uris, graph_id=graph_id
             )
             if conflicts:
                 raise ImplConflictError(f"Objects with URIs already exist: {', '.join(conflicts)}")
@@ -283,10 +360,17 @@ class ObjectsImpl:
             if hasattr(_ops, "precommit_terms"):   # sparql_sql only
                 await _ops.precommit_terms(space_id, quads)
 
+            # Prototype objects take their prototype's lock, as the prototype API
+            # does (`/kgprototypes`); other objects take none, as before.
+            proto_keys = await self._prototype_lock_keys(space_id, graph_id, quads)
+
             # Step 4: Execute batch insert with transaction
             async def create_operation(transaction):
                 from .impl_utils import get_db_space_impl
                 db_space_impl = await get_db_space_impl(self.space_manager, space_id)
+                if proto_keys:
+                    from ...db.sparql_sql.entity_lock import lock_entities
+                    await lock_entities(transaction.connection, proto_keys)
                 
                 added_count = await db_space_impl.db_ops.add_rdf_quads_batch(
                     space_id, quads, auto_commit=False, transaction=transaction
@@ -360,8 +444,15 @@ class ObjectsImpl:
             # no grouping is locked by its own URI.
             from ...db.sparql_sql.entity_lock import lock_entities
 
-            stored_groups = _groupings(await batch_get_existing_quads_for_uris(
-                self.space_manager, space_id, graph_id, subject_uris))
+            stored_quads = await batch_get_existing_quads_for_uris(
+                self.space_manager, space_id, graph_id, subject_uris)
+            # Prototype roots, stored and incoming, lock with the groupings so a
+            # `/objects` update of prototype objects serializes with the
+            # prototype API (`/kgprototypes`), which locks the same roots.
+            incoming_groups = incoming_groups | await self._prototype_lock_keys(
+                space_id, graph_id, new_quads)
+            stored_groups = _groupings(stored_quads) | await self._prototype_lock_keys(
+                space_id, graph_id, stored_quads)
 
             # The new quads' terms, committed before the locked transaction
             # (`issues/358`); see create_objects_batch.
@@ -388,7 +479,8 @@ class ObjectsImpl:
                     missing_uris = [uri for uri in subject_uris if uri not in existing_uris]
                     if missing_uris:
                         raise ImplValidationError(f"Objects not found: {', '.join(missing_uris)}")
-                    now_groups = _groupings(existing_quads)
+                    now_groups = _groupings(existing_quads) | await self._prototype_lock_keys(
+                        space_id, graph_id, existing_quads)
                     if not now_groups <= lock_set:
                         raise _Regrouped(now_groups)
 

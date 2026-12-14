@@ -55,7 +55,8 @@ class SubjectWriteFailed(Exception):
 
 
 
-async def check_subject_uri_conflicts(space_manager, space_id: str, subject_uris: List[str]) -> List[str]:
+async def check_subject_uri_conflicts(space_manager, space_id: str, subject_uris: List[str],
+                                      graph_id: Optional[str] = None) -> List[str]:
     """
     Check for existing objects with same subject URIs using db_objects layer.
     
@@ -84,7 +85,8 @@ async def check_subject_uri_conflicts(space_manager, space_id: str, subject_uris
             raise ImplValidationError(f"Database implementation not available for space '{space_id}'")
         
         # Use db_objects layer for optimized conflict detection
-        existing_uris = await db_space_impl.db_objects.get_existing_object_uris(space_id, subject_uris)
+        existing_uris = await db_space_impl.db_objects.get_existing_object_uris(
+            space_id, subject_uris, graph_id=graph_id)
         
         logger.debug(f"Found {len(existing_uris)} existing URIs out of {len(subject_uris)} checked")
         return existing_uris
@@ -272,7 +274,8 @@ def extract_subject_uris(objects: List) -> List[str]:
 async def batch_check_subject_uri_conflicts(
     space_manager, 
     space_id: str, 
-    subject_uris: List[str]
+    subject_uris: List[str],
+    graph_id: Optional[str] = None,
 ) -> List[str]:
     """
     Check for URI conflicts for multiple objects in batch.
@@ -294,7 +297,7 @@ async def batch_check_subject_uri_conflicts(
         
         # Use existing utility for batch checking
         conflicts = await check_subject_uri_conflicts(
-            space_manager, space_id, subject_uris
+            space_manager, space_id, subject_uris, graph_id=graph_id
         )
         
         return conflicts

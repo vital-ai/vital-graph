@@ -170,27 +170,35 @@ class SparqlSQLDbObjects:
     # ------------------------------------------------------------------
 
     async def get_existing_object_uris(
-        self, space_id: str, uris: List[str]
+        self, space_id: str, uris: List[str], graph_id: Optional[str] = None
     ) -> List[str]:
-        """Return which of the given URIs actually exist in the space."""
-        try:
-            if not uris:
-                return []
+        """Return which of the given URIs exist — in `graph_id` if given, else
+        anywhere in the space.
 
-            uri_values = " ".join(f"<{u}>" for u in uris)
-            query = f"""
+        An object is (subject, graph): every per-space table is keyed by
+        context too, so the same URI in two graphs is two objects. A
+        create-conflict check must therefore ask about ITS graph; asked about
+        the whole space it refused, for example, a types graph per account in
+        one shared space whenever two accounts used the same URI.
+
+        RAISES on a failed query. It used to log and return [] — "no
+        conflicts" — so a failed check let a duplicate create through
+        (the `issues/215` class: a failure read as an empty answer).
+        """
+        if not uris:
+            return []
+        uri_values = " ".join(f"<{u}>" for u in uris)
+        pattern = f"VALUES ?s {{ {uri_values} }}\n                ?s ?p ?o ."
+        if graph_id:
+            pattern = f"GRAPH <{graph_id}> {{ {pattern} }}"
+        query = f"""
             SELECT DISTINCT ?s WHERE {{
-                VALUES ?s {{ {uri_values} }}
-                ?s ?p ?o .
+                {pattern}
             }}
             """
-            result = await self.space_impl.execute_sparql_query(space_id, query)
-            bindings = self._extract_bindings(result)
-            return [b['s']['value'] for b in bindings if 's' in b]
-
-        except Exception as e:
-            self.logger.error("get_existing_object_uris failed: %s", e)
-            return []
+        result = await self.space_impl.execute_sparql_query(space_id, query)
+        bindings = self._extract_bindings(result)
+        return [b['s']['value'] for b in bindings if 's' in b]
 
     # ------------------------------------------------------------------
     # get_object_by_uri

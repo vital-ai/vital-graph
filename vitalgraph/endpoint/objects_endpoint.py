@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 import logging
 
 from ..endpoint.impl.objects_impl import ObjectsImpl
+from ..endpoint.impl.impl_utils import ImplConflictError
 from vitalgraph.model.quad_model import Quad, QuadRequest, QuadResponse, QuadResultsResponse
 from vitalgraph.utils.quad_format_utils import quad_list_to_graphobjects, graphobjects_to_quad_list
 from vitalgraph.model.objects_model import ObjectCreateResponse, ObjectUpdateResponse, ObjectDeleteResponse
@@ -256,6 +257,15 @@ class GraphObjectsEndpoint:
             )
         except HTTPException:
             raise
+        except ImplConflictError as e:
+            # The URIs already exist in this graph: a domain outcome (HTTP 200),
+            # not a server fault. It was a 500.
+            return ObjectCreateResponse(
+                status=OperationStatus.ALREADY_EXISTS,
+                message=str(e),
+                created_count=0,
+                created_uris=[],
+            )
         except Exception as e:
             if _lock_timeout_in(e):
                 # Contention, not a fault: a domain outcome the caller can

@@ -158,7 +158,7 @@ class FilesImpl:
             # Check for URI conflicts
             subject_uris = [str(obj.URI) for obj in graph_objects]
             conflicts = await batch_check_subject_uri_conflicts(
-                self.space_manager, space_id, subject_uris
+                self.space_manager, space_id, subject_uris, graph_id=graph_id
             )
             if conflicts:
                 raise ValueError(f"Files with URIs already exist: {', '.join(conflicts)}")
