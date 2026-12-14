@@ -2,6 +2,92 @@
 
 Notable changes per release. Dates are the release date, not the first commit.
 
+## Unreleased
+
+New: **KG prototypes**, which say how a type is composed (ordered frames and
+slots, with cardinality and constraints; several per type). They come with a
+read / write / search API, Python and TS clients, and UI pages. **KG type search
+can now be set up on any space** in one idempotent call. Search and fuzzy
+mappings are unique per (index, mapping type, type URI). Plus fixes to
+concurrent `/objects` writes (`357`, `358`) and an entity lock (`173`). Guide:
+`docs/kg_types_and_prototypes.md`.
+
+### Per install
+
+Run as the role that owns the tables (`vitalgraph_user` on production).
+
+1. `scripts/migrate_mapping_key_unique.py --all`, then `--apply`. It can run
+   before or after deploying the server.
+   - The dry run lists each space's duplicate search / fuzzy mappings and the
+     missing unique indexes.
+   - `--apply`, per space in one locked transaction:
+     - search duplicates: keeps the lowest mapping id (the only one ever used)
+       and moves the others' index associations onto it;
+     - fuzzy duplicates: merges the others' properties into the kept mapping;
+     - deletes the duplicates;
+     - creates `uq_{space}_{search|fuzzy}_mapping_key`.
+   - Idempotent. Until it runs, the server still prevents new duplicates (an
+     advisory lock); existing ones stay.
+2. Optional, per space that stores KG types outside `sp_kg_types` and wants type
+   search: `POST /api/graphs/kgtypes/search-setup?space_id=…` (or
+   `client.kgtypes.setup_search`). Idempotent; it queues the space's existing
+   types for indexing.
+
+### Added — KG prototypes (server, Python and TS clients, UI)
+
+- **Read:** `GET /api/graphs/kgprototypes/entity` and `/frame` (by `uri`,
+  `uri_list` or type URI; `include_documentation`), and `GET /kgprototypes`
+  (paged). Each view is complete and ordered.
+- **Write:** `POST /kgprototypes/entity` and `/frame` replace one prototype and
+  write only the difference. Results are `created` / `updated` / `no_op`;
+  `invalid_request` lists every problem and writes nothing.
+  - Ownership: a frame owns its slots; an entity owns only its frame links;
+    types are never written.
+- **Delete:** `DELETE /kgprototypes/entity` and `/frame`. Nothing cascades. A
+  frame prototype in use is refused unless `force=true`.
+- **Search:** `GET /kgprototypes/search` finds prototypes by their type, using
+  the space's KG type search. In a space without the type index it answers by
+  type name (`mode: "name"`).
+- **UI:** a KG Prototypes page (list, search, delete); a detail page with an
+  editor (reorder, min / max, add / remove slots or frame links); a panel on KG
+  type pages. Type links open the type in the prototype's own space. KG type
+  pages honour `/space/:spaceId/kg-types/:id`.
+- Requires `vital-ai-haley-kg==0.1.27` (pinned).
+
+### Added — KG type search on any space
+
+- `POST /api/graphs/kgtypes/search-setup?space_id=` creates what is missing of
+  the `kgtype_default` vector index, FTS index and mappings, then queues the
+  space's existing types for indexing. Results are `created` or
+  `already_exists`.
+- `GET` on the same path reports whether the space is ready.
+- Clients: Python `kgtypes.setup_search` / `get_search_setup`, TS
+  `kgtypes.setupSearch` / `getSearchSetup`.
+
+### Changed — behaviour a caller will see
+
+- **`POST /api/search-mappings` and `POST /api/fuzzy-mappings` return an
+  existing mapping with the same (index, mapping type, type URI)** unchanged,
+  as `already_exists`, instead of inserting a duplicate. Use `PUT` to change a
+  mapping.
+- **Adding a property already on a mapping** returns `already_exists` (was an
+  error). A fuzzy add-property on a missing mapping returns `not_found` (was a
+  500).
+- **`/objects` create checks URI conflicts per graph, not per space.** A
+  conflict is HTTP 200 `already_exists`. The Python client no longer reports
+  `created=True` for it.
+
+### Fixed
+
+- `/objects` update ran its delete outside its own transaction (not atomic).
+  Search indexes could lag by up to 10 s after an update (`357`).
+- Concurrent `/objects` writes in one space timed out (HTTP 500) on shared new
+  terms. A lock timeout is now `store_failed` (`358`).
+- `update_entity_subject_only` takes the entity lock and re-checks existence
+  under it (`173`).
+- `/objects` writes to KG prototype objects take the prototype's lock, the same
+  lock the prototype API takes.
+
 ## 0.0.50 — 2026-12-10
 
 92 commits since 0.0.49. New in the entity registry: **batch identifier

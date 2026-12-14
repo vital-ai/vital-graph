@@ -71,6 +71,7 @@ await client.open();
 | Graphs                    | `client.graphs`      |
 | Objects                   | `client.objects`     |
 | KGTypes                   | `client.kgtypes`     |
+| KGPrototypes              | `client.kgprototypes` |
 | KGEntities                | `client.kgentities`  |
 | KGFrames                  | `client.kgframes`    |
 | KGRelations               | `client.kgrelations` |
@@ -88,10 +89,16 @@ await client.open();
 | Processes                 | `client.processes`   |
 | Vector Mappings           | `client.vectorMappings` |
 | Vector Indexes            | `client.vectorIndexes`  |
+| Search Mappings           | `client.searchMappings` |
+| Fuzzy Mappings            | `client.fuzzyMappings`  |
 | Geo Config                | `client.geoConfig`   |
 | Geo Points                | `client.geoPoints`   |
 | Agent Registry            | `client.agentRegistry` |
 | Entity Registry           | `client.entityRegistry` |
+
+KG types and prototypes in any space, including the one-call type search setup
+(`client.kgtypes.setupSearch(spaceId)`): see
+[docs/kg_types_and_prototypes.md](../docs/kg_types_and_prototypes.md).
 
 ## Retry & Error Handling
 

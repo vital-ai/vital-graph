@@ -59,7 +59,8 @@ High-level domain model on top of RDF via the VitalSigns ontology:
 - **KGEntities** — Primary business objects
 - **KGFrames** — Structured data containers attached to entities
 - **KGSlots** — Typed value holders within frames
-- **KGTypes** — Schema/type definitions
+- **KGTypes** — Schema/type definitions, in `sp_kg_types` or any space
+- **KGPrototypes** — How a type is composed (ordered frames / slots, cardinality, constraints); several per type
 - **KGRelations** — Typed edges between entities
 - **KGDocuments** — Documents with segmentation for RAG workflows
 
@@ -172,6 +173,10 @@ bin/                     CLI scripts
 ---
 
 ## Further Documentation
+
+- [KG types and prototypes in any space](kg_types_and_prototypes.md) — where
+  types live, setting up type search in a space, the prototype API, mapping
+  identity.
 
 This document will be expanded as the system evolves. For detailed planning
 and design documents, see the `planning/` directory.
