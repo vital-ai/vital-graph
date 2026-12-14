@@ -249,3 +249,87 @@ async def setup_kgtype_search(conn, space_id: str) -> bool:
 
     mapping_ok = await ensure_kgtype_mappings(conn, space_id)
     return mapping_ok
+
+
+# ---------------------------------------------------------------------------
+# Provisioning an existing space through the API (kgtypes_as_graph_objects V4)
+# ---------------------------------------------------------------------------
+
+EXPECTED_MAPPINGS = 4   # base + KGEntityType + KGFrameType + KGSlotType (ensure_kgtype_mappings)
+_RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
+
+
+async def kgtype_search_status(conn, space_id: str) -> dict:
+    """Which parts of KG type search the space has. `ready` = all of them."""
+    p = space_prefix(space_id)
+    vec_row = await conn.fetchval(
+        f"SELECT count(*) FROM {p}_vector_index WHERE index_name = $1", KGTYPE_INDEX_NAME)
+    fts_row = await conn.fetchval(
+        f"SELECT count(*) FROM {p}_fts_index WHERE index_name = $1", KGTYPE_INDEX_NAME)
+    vec_table, fts_table = await conn.fetchrow(
+        "SELECT to_regclass($1) IS NOT NULL, to_regclass($2) IS NOT NULL",
+        f"{p}_vec_{KGTYPE_INDEX_NAME}", f"{p}_fts_{KGTYPE_INDEX_NAME}")
+    mappings = await conn.fetchval(
+        f"SELECT count(DISTINCT coalesce(type_uri, '')) FROM {p}_search_mapping "
+        f"WHERE mapping_type = 'kgtype' AND index_name = $1", KGTYPE_INDEX_NAME)
+    vector_index = bool(vec_row) and vec_table
+    fts_index = bool(fts_row) and fts_table
+    return {
+        "vector_index": vector_index,
+        "fts_index": fts_index,
+        "mappings": int(mappings),
+        "mappings_expected": EXPECTED_MAPPINGS,
+        "ready": vector_index and fts_index and mappings >= EXPECTED_MAPPINGS,
+    }
+
+
+async def _enqueue_existing_types(conn, space_id: str) -> int:
+    """Queue every KG type object already in the space (any graph) for an index
+    sync, so the regular index-sync worker embeds and FTS-indexes them. Types
+    written before the mappings existed were never indexed."""
+    from vitalgraph.vectorization.auto_sync import _generate_term_uuid
+    from vitalgraph.vectorization.vector_populator import _resolve_vitaltype_filter
+    from vitalgraph.vectorization import index_sync_queue as Q
+
+    classes = _resolve_vitaltype_filter("kgtype") or [TYPE_URI_ENTITY, TYPE_URI_FRAME, TYPE_URI_SLOT]
+    rows = await conn.fetch(
+        f"SELECT DISTINCT context_uuid, subject_uuid FROM {space_prefix(space_id)}_rdf_quad "
+        f"WHERE predicate_uuid = $1 AND object_uuid = ANY($2::uuid[])",
+        _generate_term_uuid(_RDF_TYPE), [_generate_term_uuid(c) for c in classes])
+    by_graph: dict = {}
+    for r in rows:
+        by_graph.setdefault(r["context_uuid"], []).append(r["subject_uuid"])
+    queued = 0
+    for ctx in sorted(by_graph):
+        queued += await Q.enqueue(conn, space_id, ctx, by_graph[ctx], "upsert")
+    return queued
+
+
+async def provision_kgtype_search(conn, space_id: str) -> dict:
+    """Give an existing space KG type search, idempotently.
+
+    In one transaction, serialized per space by an advisory lock: create
+    whatever of the `kgtype_default` vector index, FTS index and four mappings
+    is missing (the `ensure_*` functions skip what exists, so a re-run creates
+    nothing and no duplicate mappings), then queue the space's existing KG type
+    objects for indexing — only when something was created. Returns
+    `{created: bool, before, after, queued}`; raises on failure (nothing is
+    kept: the transaction rolls back).
+    """
+    async with conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))",
+                           f"vg:kgtype_search_setup:{space_id}")
+        before = await kgtype_search_status(conn, space_id)
+        if before["ready"]:
+            return {"created": False, "before": before, "after": before, "queued": 0}
+        if not await ensure_kgtype_index(conn, space_id):
+            raise RuntimeError(f"could not create the {KGTYPE_INDEX_NAME} vector index")
+        if not await ensure_kgtype_fts_index(conn, space_id):
+            raise RuntimeError(f"could not create the {KGTYPE_INDEX_NAME} FTS index")
+        if not await ensure_kgtype_mappings(conn, space_id):
+            raise RuntimeError(f"could not create the {KGTYPE_INDEX_NAME} search mappings")
+        after = await kgtype_search_status(conn, space_id)
+        if not after["ready"]:
+            raise RuntimeError(f"KG type search incomplete after setup: {after}")
+        queued = await _enqueue_existing_types(conn, space_id)
+    return {"created": True, "before": before, "after": after, "queued": queued}

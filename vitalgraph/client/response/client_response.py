@@ -861,6 +861,19 @@ class KGTypeSearchResponse(VitalGraphResponse):
         return not self.error_code
 
 
+class KGTypeSearchSetupResponse(VitalGraphResponse):
+    """KG type search in a space (`/kgtypes/search-setup`): the kgtype_default
+    vector index, FTS index and search mappings. GET: status found / not_found;
+    POST: created (existing types queued for indexing) / already_exists."""
+    space_id: str = Field("", description="Space ID")
+    vector_index: bool = Field(False, description="kgtype_default vector index present")
+    fts_index: bool = Field(False, description="kgtype_default FTS index present")
+    mappings: int = Field(0, description="kgtype search mappings present")
+    mappings_expected: int = Field(4, description="kgtype search mappings a ready space has")
+    ready: bool = Field(False, description="All parts present")
+    queued_subjects: int = Field(0, description="Existing KG type objects queued for indexing (POST)")
+
+
 # ============================================================================
 # Objects Response Classes
 # ============================================================================

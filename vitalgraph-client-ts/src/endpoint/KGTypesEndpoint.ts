@@ -13,6 +13,7 @@ import type {
   KGTypeDocumentationUpdateResponse,
   KGTypeDocumentationDeleteResponse,
   KGTypeSearchResponse,
+  KGTypeSearchSetupResponse,
 } from '../response/types.js';
 
 export class KGTypesEndpoint extends BaseEndpoint {
@@ -141,5 +142,20 @@ export class KGTypesEndpoint extends BaseEndpoint {
         page_size: options?.page_size, offset: options?.offset,
       },
     });
+  }
+
+  // ── Search setup (per space) ───────────────────────────────────────
+
+  /** Whether the space has KG type search: status `found` when ready, `not_found` otherwise. */
+  async getSearchSetup(spaceId: string): Promise<KGTypeSearchSetupResponse> {
+    validateRequired({ space_id: spaceId });
+    return this.request('GET', '/api/graphs/kgtypes/search-setup', { params: { space_id: spaceId } });
+  }
+
+  /** Give the space KG type search, idempotently: `created` (existing types queued
+   * for indexing) or `already_exists`. */
+  async setupSearch(spaceId: string): Promise<KGTypeSearchSetupResponse> {
+    validateRequired({ space_id: spaceId });
+    return this.request('POST', '/api/graphs/kgtypes/search-setup', { params: { space_id: spaceId } });
   }
 }

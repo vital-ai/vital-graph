@@ -33,7 +33,7 @@ from vitalgraph.model.kgtypes_model import (
     KGTypeDescriptionResponse,
     KGTypeDocumentationRequest, KGTypeDocumentationResponse,
     KGTypeDocumentationUpdateResponse, KGTypeDocumentationDeleteResponse,
-    KGTypeSearchResponse,
+    KGTypeSearchResponse, KGTypeSearchSetupResponse,
 )
 from vitalgraph.model.result_status import OperationStatus
 from ..auth.role_dependencies import require_space_read, require_space_write, require_system_space_write
@@ -273,6 +273,38 @@ class KGTypesEndpoint:
             require_space_read(current_user, space_id)
             return await self._search_types(space_id, self._types_graph(space_id), q, type, search_mode or "keyword", current_user, alpha=alpha, page_size=page_size, offset=offset)
 
+        # GET/POST /api/graphs/kgtypes/search-setup - KG type search in a space
+        @self.router.get(
+            "/kgtypes/search-setup",
+            response_model=KGTypeSearchSetupResponse,
+            tags=["KG Types"],
+            summary="KG Type Search Setup Status",
+            description="Whether the space has KG type search (kgtype_default vector + FTS index and mappings)",
+        )
+        async def get_kgtype_search_setup(
+            space_id: str = Query(..., description="Space ID"),
+            current_user: Dict = Depends(self.auth_dependency),
+        ):
+            require_space_read(current_user, space_id)
+            return await self._kgtype_search_setup(space_id, provision=False)
+
+        @self.router.post(
+            "/kgtypes/search-setup",
+            response_model=KGTypeSearchSetupResponse,
+            tags=["KG Types"],
+            summary="Set Up KG Type Search",
+            description=("Give a space KG type search: create whatever of the kgtype_default vector index, "
+                         "FTS index and search mappings is missing, then queue the space's existing KG "
+                         "types for indexing. Idempotent: a repeat creates nothing (ALREADY_EXISTS)."),
+        )
+        async def post_kgtype_search_setup(
+            space_id: str = Query(..., description="Space ID"),
+            current_user: Dict = Depends(self.auth_dependency),
+        ):
+            require_system_space_write(current_user, space_id)
+            require_space_write(current_user, space_id)
+            return await self._kgtype_search_setup(space_id, provision=True)
+
         # POST /api/graphs/kgtypes - Create new KG types
         @self.router.post(
             "/kgtypes",
@@ -328,6 +360,35 @@ class KGTypesEndpoint:
             require_space_write(current_user, space_id)
             return await self._delete_kgtypes(space_id, self._types_graph(space_id), uri, uri_list, request.data if request else None, current_user)
     
+    async def _kgtype_search_setup(self, space_id: str, provision: bool) -> KGTypeSearchSetupResponse:
+        from ..kg_impl.kgtype_index_setup import kgtype_search_status, provision_kgtype_search
+        record = await self.space_manager.get_space_or_load(space_id)
+        if not record:
+            return KGTypeSearchSetupResponse(status=OperationStatus.NOT_FOUND, space_id=space_id,
+                                             message=f"Space {space_id} not found")
+        pool = getattr(getattr(self.space_manager, "db_impl", None), "connection_pool", None)
+        if pool is None:
+            raise HTTPException(status_code=500, detail="Database not available")
+        async with pool.acquire() as conn:
+            if not provision:
+                st = await kgtype_search_status(conn, space_id)
+                return KGTypeSearchSetupResponse(
+                    status=OperationStatus.FOUND if st["ready"] else OperationStatus.NOT_FOUND,
+                    space_id=space_id, **st,
+                    message="" if st["ready"] else "KG type search is not set up in this space")
+            try:
+                r = await provision_kgtype_search(conn, space_id)
+            except Exception as e:
+                self.logger.error("KG type search setup failed for %s: %s", space_id, e)
+                return KGTypeSearchSetupResponse(status=OperationStatus.STORE_FAILED, space_id=space_id,
+                                                 message=f"KG type search setup failed: {e}")
+        if not r["created"]:
+            return KGTypeSearchSetupResponse(status=OperationStatus.ALREADY_EXISTS, space_id=space_id,
+                                             **r["after"], message="KG type search already set up")
+        return KGTypeSearchSetupResponse(
+            status=OperationStatus.CREATED, space_id=space_id, **r["after"], queued_subjects=r["queued"],
+            message=f"KG type search set up; {r['queued']} existing type objects queued for indexing")
+
     async def _get_type_description_text(self, type_uri: str, mapping_type: str):
         """Fetch type-specific description from sp_kg_types via the description lookup."""
         from vitalgraph.vectorization.kgtype_description_lookup import KGTypeDescriptionLookup

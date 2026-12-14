@@ -37,6 +37,7 @@ from ..response.client_response import (
     KGTypeDocumentationUpdateResponse,
     KGTypeDocumentationDeleteResponse,
     KGTypeSearchResponse,
+    KGTypeSearchSetupResponse,
 )
 from ..response.response_builder import build_success_response, build_error_response
 
@@ -738,3 +739,36 @@ class KGTypesEndpoint(BaseEndpoint):
         params = {'type_uri': type_uri, 'mapping_type': mapping_type}
 
         return await self._make_typed_request('GET', url, KGTypeDescriptionResponse, params=params)
+
+    # ── Search setup (per space) ───────────────────────────────────
+
+    async def get_search_setup(self, space_id: str) -> KGTypeSearchSetupResponse:
+        """Whether `space_id` has KG type search (the kgtype_default vector index,
+        FTS index and mappings). status FOUND when ready, NOT_FOUND otherwise."""
+        return await self._search_setup("GET", space_id)
+
+    async def setup_search(self, space_id: str) -> KGTypeSearchSetupResponse:
+        """Give `space_id` KG type search, idempotently: creates what is missing and
+        queues the space's existing KG types for indexing (CREATED), or changes
+        nothing when already set up (ALREADY_EXISTS). sp_kg_types has it already."""
+        return await self._search_setup("POST", space_id)
+
+    async def _search_setup(self, method: str, space_id: str) -> KGTypeSearchSetupResponse:
+        self._check_connection()
+        validate_required_params(space_id=space_id)
+        try:
+            url = f"{self._get_server_url()}/api/graphs/kgtypes/search-setup"
+            response = await self._make_authenticated_request(method, url, params={"space_id": space_id})
+            data = response.json()
+            fields = ("space_id", "vector_index", "fts_index", "mappings", "mappings_expected",
+                      "ready", "queued_subjects")
+            return build_success_response(
+                KGTypeSearchSetupResponse, status_code=200, status=data.get("status"),
+                message=data.get("message", ""), **{k: data[k] for k in fields if k in data})
+        except VitalGraphClientError as e:
+            return build_error_response(KGTypeSearchSetupResponse, error_code=e.status_code or 500, error_message=str(e),
+                                        status_code=e.status_code or 500, space_id=space_id)
+        except Exception as e:
+            logger.error(f"Error in KG type search setup ({method}): {e}")
+            return build_error_response(KGTypeSearchSetupResponse, error_code=500, error_message=str(e),
+                                        status_code=http_status_of(e), space_id=space_id)

@@ -462,6 +462,18 @@ export interface KGTypeSearchResponse extends VitalGraphResponse {
   query: string;
 }
 
+/** KG type search in a space (`/kgtypes/search-setup`). */
+export interface KGTypeSearchSetupResponse extends VitalGraphResponse {
+  space_id: string;
+  vector_index: boolean;
+  fts_index: boolean;
+  mappings: number;
+  mappings_expected: number;
+  ready: boolean;
+  /** Existing KG type objects queued for indexing (setup only). */
+  queued_subjects: number;
+}
+
 // ============================================================================
 // Objects Responses
 // ============================================================================

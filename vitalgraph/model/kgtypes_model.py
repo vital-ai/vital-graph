@@ -176,3 +176,19 @@ class KGTypeDescriptionResponse(ResultStatus):
     mapping_type: str = Field("kgentity", description="Mapping type used")
     description: Optional[str] = Field(None, description="Type description text")
 
+
+
+class KGTypeSearchSetupResponse(ResultStatus):
+    """KG type search in a space: the `kgtype_default` vector index, FTS index and
+    search mappings (`/kgtypes/search`, `vg:` search functions over types, and
+    `/kgprototypes/search` read them). GET: FOUND when ready, NOT_FOUND when any
+    part is missing. POST: CREATED when the setup created something (and queued
+    the space's existing types for indexing), ALREADY_EXISTS when it was ready."""
+    status: OperationStatus = Field(OperationStatus.FOUND)
+    space_id: str
+    vector_index: bool = False
+    fts_index: bool = False
+    mappings: int = 0
+    mappings_expected: int = 4
+    ready: bool = False
+    queued_subjects: int = Field(0, description="Existing KG type objects queued for indexing (POST)")
