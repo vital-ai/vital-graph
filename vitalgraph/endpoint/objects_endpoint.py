@@ -19,6 +19,28 @@ from vitalgraph.model.result_status import OperationStatus
 from ..auth.role_dependencies import require_space_read, require_space_write
 
 
+
+def _lock_timeout_in(exc: BaseException) -> bool:
+    """True if a lock timeout (SQLSTATE 55P03, or an `EntityLockTimeout`) is
+    anywhere on `exc`'s cause/context chain (`issues/358`).
+
+    The impl layer re-wraps database errors ("Transaction execution failed:
+    ..."), so the original is on the chain, not on top."""
+    from ..db.sparql_sql.entity_lock import EntityLockTimeout, LOCK_NOT_AVAILABLE
+    seen = set()
+    e = exc
+    while e is not None and id(e) not in seen and len(seen) < 16:
+        seen.add(id(e))
+        if isinstance(e, EntityLockTimeout) or getattr(e, "sqlstate", None) == LOCK_NOT_AVAILABLE:
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
+_LOCK_TIMEOUT_MESSAGE = (
+    "Not written: another write held a lock this one needed past the lock "
+    "timeout. Nothing was written; retry.")
+
 class GraphObjectsEndpoint:
     """Graph Objects endpoint handler."""
     
@@ -235,6 +257,16 @@ class GraphObjectsEndpoint:
         except HTTPException:
             raise
         except Exception as e:
+            if _lock_timeout_in(e):
+                # Contention, not a fault: a domain outcome the caller can
+                # retry, not a 500 (`issues/358`).
+                self.logger.warning(f"Create objects lock timeout in {space_id}/{graph_id}: {e}")
+                return ObjectCreateResponse(
+                    status=OperationStatus.STORE_FAILED,
+                    message=_LOCK_TIMEOUT_MESSAGE,
+                    created_count=0,
+                    created_uris=[],
+                )
             self.logger.error(f"Error creating objects: {e}")
             raise HTTPException(status_code=500, detail=f"Error creating graph objects: {str(e)}")
 
@@ -272,6 +304,14 @@ class GraphObjectsEndpoint:
         except HTTPException:
             raise
         except Exception as e:
+            if _lock_timeout_in(e):
+                self.logger.warning(f"Update objects lock timeout in {space_id}/{graph_id}: {e}")
+                return ObjectUpdateResponse(
+                    status=OperationStatus.STORE_FAILED,
+                    message=_LOCK_TIMEOUT_MESSAGE,
+                    updated_count=0,
+                    updated_uri=None,
+                )
             self.logger.error(f"Error updating objects: {e}")
             raise HTTPException(status_code=500, detail=f"Error updating graph objects: {str(e)}")
 

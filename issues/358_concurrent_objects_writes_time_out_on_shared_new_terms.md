@@ -1,6 +1,39 @@
 # 358 — Concurrent /objects writes in one space time out on shared new terms (HTTP 500)
 
-## Status: OPEN — found 2026-12-13 loading a shared space for the kgtypes scale checks (local dev stack)
+## Status: FIXED (uncommitted) 2026-12-13 — options 2 and 3, verified on the local dev stack, rebuilt
+
+**What changed**
+- `SparqlSQLSpaceImpl.precommit_terms` (+ `db_ops.precommit_terms`): a write's
+  terms are inserted in a short transaction of their own; `/objects` create and
+  update call it before opening their transaction (update: before the locks).
+  The write's own `_ensure_terms` then finds them committed and waits for
+  nothing.
+- `_ensure_terms` reads which terms already exist (one `SELECT ... = ANY`) and
+  inserts only the missing ones, and resolves each datatype once per call
+  instead of one `SELECT datatype_id` round trip per typed literal. Both were
+  inside every write's transaction before.
+- `/objects` create/update: a lock timeout anywhere on the exception chain
+  (SQLSTATE 55P03 or `EntityLockTimeout`) is a domain outcome — HTTP 200,
+  `STORE_FAILED`, "nothing was written; retry" — not a 500.
+
+**Evidence**
+- Term step for a 200-object write (1,000 quads, 607 distinct terms), 5 runs:
+  all-new 437/575/1,037 ms → **59/83/106 ms**; all existing 347/526/1,573 ms →
+  **6/7/7 ms**.
+- The failing batch (50 graphs incl. 10 × 300 types and 50 × 200 entities,
+  200-object writes, 4 concurrent): before, 67 lock-wait samples on the term
+  table, 121 s, and the first full load hit two 500s. After: 2 samples, **74 s**
+  (2 runs), no failures; at 8 concurrent: 6 samples, 61 s, no failures, no
+  lock timeouts logged.
+- Tests: `tests/unit/test_objects_precommit_terms_and_lock_timeout.py` (5; all
+  fail on the old code), `tests/integration/test_precommit_terms_removes_term_lock_wait.py`
+  (3, real Postgres: an uncommitted new term makes a second writer hit 55P03;
+  a pre-committed one makes it wait for nothing; idempotent). Related unit
+  tests and ~80 integration files on the dev DB pass, except
+  `test_edge_types_read_off_the_edge_table.py`, which fails the same way on HEAD
+  without this change (environmental).
+
+Not done: option 1 (moving `/objects` onto the bulk insert path).
 
 ## What
 

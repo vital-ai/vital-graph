@@ -275,6 +275,14 @@ class ObjectsImpl:
             # Step 3: Convert GraphObjects to quads using batch utility
             quads = await batch_graphobjects_to_quads(graph_objects, graph_id)
             
+            # Commit the batch's terms first, outside the write's transaction, so
+            # concurrent writes sharing a new term do not wait on each other for
+            # the length of a whole write (`issues/358`).
+            from .impl_utils import get_db_space_impl
+            _ops = (await get_db_space_impl(self.space_manager, space_id)).db_ops
+            if hasattr(_ops, "precommit_terms"):   # sparql_sql only
+                await _ops.precommit_terms(space_id, quads)
+
             # Step 4: Execute batch insert with transaction
             async def create_operation(transaction):
                 from .impl_utils import get_db_space_impl
@@ -354,6 +362,13 @@ class ObjectsImpl:
 
             stored_groups = _groupings(await batch_get_existing_quads_for_uris(
                 self.space_manager, space_id, graph_id, subject_uris))
+
+            # The new quads' terms, committed before the locked transaction
+            # (`issues/358`); see create_objects_batch.
+            from .impl_utils import get_db_space_impl
+            _ops = (await get_db_space_impl(self.space_manager, space_id)).db_ops
+            if hasattr(_ops, "precommit_terms"):   # sparql_sql only
+                await _ops.precommit_terms(space_id, new_quads)
 
             for attempt in range(_REGROUP_RETRIES + 1):
                 lock_set = set(subject_uris) | incoming_groups | stored_groups

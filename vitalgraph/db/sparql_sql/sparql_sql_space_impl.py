@@ -706,6 +706,13 @@ class _SparqlSQLDbOpsAdapter:
         return await self._impl.remove_rdf_quads_batch(
             space_id, quads, connection=conn)
 
+    async def precommit_terms(self, space_id: str, quads: list) -> int:
+        """Commit these quads' terms before the write's own transaction opens
+        (`issues/358`). Call it OUTSIDE the caller's transaction."""
+        if not quads:
+            return 0
+        return await self._impl.precommit_terms(space_id, quads)
+
     async def add_rdf_quads_batch_bulk(self, space_id: str, quads: list,
                                       connection=None) -> int:
         if not quads:
@@ -3644,6 +3651,39 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
             f"VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING", *args)
         return args[0]
 
+    async def precommit_terms(self, space_id: str, quads: list) -> int:
+        """Insert the terms of `quads` in a short transaction of their own.
+
+        `issues/358`. A term row inserted by an open transaction blocks every
+        other transaction inserting the same term text until the first commits
+        (`INSERT ... ON CONFLICT DO NOTHING` waits on an uncommitted conflicting
+        row). Two writes into one space that share any NEW term — a type name,
+        a common value — therefore serialize for the whole length of the
+        first write's transaction; four concurrent 200-object `/objects` writes
+        queued past `lock_timeout` and failed with HTTP 500.
+
+        Committing the terms first, in a transaction that does nothing else,
+        leaves the write's own `_ensure_terms` finding them already committed,
+        which takes no lock and waits for nothing. Concurrent pre-commits still
+        meet on a shared new term, but for the length of one ordered insert, not
+        of a whole write.
+
+        Safe to do outside the write: a term row is content-addressed
+        (`term_uuid` derives from its text, type, language and datatype), so
+        inserting it twice is a no-op, and a write that fails afterwards leaves
+        only rows nothing references yet — which is also what a rolled-back
+        write's terms used to look like to every other reader. The write still
+        ensures its terms itself, so nothing depends on this having run.
+        """
+        terms = [x for quad in quads for x in quad[:4]]
+        if not terms:
+            return 0
+        t = self.schema.get_table_names(space_id)
+        async with self._db._pool.acquire() as conn:
+            async with conn.transaction():
+                ids = await self._ensure_terms(conn, t, terms)
+        return len(set(ids.values()))
+
     async def _ensure_terms(self, conn, tables: Dict[str, str],
                             terms) -> Dict[Identifier, uuid.UUID]:
         """Ensure many terms exist, inserting them in `term_uuid` ORDER.
@@ -3672,25 +3712,43 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
         """
         rows: Dict[uuid.UUID, tuple] = {}
         out: Dict[Identifier, uuid.UUID] = {}
+        # One lookup per DISTINCT datatype, not one round trip per typed
+        # literal: a 200-object write paid hundreds of identical
+        # `SELECT datatype_id ...` round trips here, inside the write's
+        # transaction (`issues/358`). Ids do not change within one call.
+        dt_cache: Dict[str, Optional[int]] = {}
         for term in terms:
             if term in out:
                 continue
-            args = await self._term_row(conn, tables, term)
+            args = await self._term_row(conn, tables, term, dt_cache=dt_cache)
             out[term] = args[0]
             rows.setdefault(args[0], args)
         if rows:
-            # One statement, deduplicated: a batch repeating a predicate 10,000
-            # times inserted it 10,000 times before this.
-            await conn.executemany(
-                f"INSERT INTO {tables['term']} "
-                f"(term_uuid, term_text, term_type, lang, datatype_id) "
-                f"VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-                [rows[k] for k in sorted(rows)])
+            # Insert only what is not already there. Most of a batch's terms
+            # usually exist — predicates and graph URIs always, and every one
+            # of them once `precommit_terms` has run (`issues/358`) — and an
+            # `ON CONFLICT DO NOTHING` execution per existing row cost ~0.6 ms
+            # each: ~350 ms for a 200-object write whose terms all existed.
+            # One read finds them. A term another transaction commits after
+            # this read is still handled by ON CONFLICT below.
+            keys = sorted(rows)
+            present = {r[0] for r in await conn.fetch(
+                f"SELECT term_uuid FROM {tables['term']} "
+                f"WHERE term_uuid = ANY($1::uuid[])", keys)}
+            missing = [rows[k] for k in keys if k not in present]
+            if missing:
+                # One statement, deduplicated, in term_uuid order (`issues/152`).
+                await conn.executemany(
+                    f"INSERT INTO {tables['term']} "
+                    f"(term_uuid, term_text, term_type, lang, datatype_id) "
+                    f"VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+                    missing)
         return out
 
     async def _term_row(self, conn, tables: Dict[str, str],
                         term: Identifier,
-                        force_type: Optional[str] = None) -> tuple:
+                        force_type: Optional[str] = None,
+                        dt_cache: Optional[Dict[str, Optional[int]]] = None) -> tuple:
         """Build the term table row for `term`, without writing it.
 
         Split out of `_ensure_term` so the insert can be ordered across a whole
@@ -3723,9 +3781,15 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
         if isinstance(term, Literal):
             lang = term.language
             if term.datatype:
-                datatype_id = await self._resolve_datatype_id(
-                    conn, tables, str(term.datatype)
-                )
+                dt_uri = str(term.datatype)
+                if dt_cache is not None and dt_uri in dt_cache:
+                    datatype_id = dt_cache[dt_uri]
+                else:
+                    datatype_id = await self._resolve_datatype_id(
+                        conn, tables, dt_uri
+                    )
+                    if dt_cache is not None:
+                        dt_cache[dt_uri] = datatype_id
 
         term_uuid = _generate_term_uuid(term_text, term_type, lang, datatype_id)
         return (term_uuid, term_text, term_type, lang, datatype_id)
