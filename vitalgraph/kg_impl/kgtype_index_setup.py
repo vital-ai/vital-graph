@@ -274,12 +274,14 @@ async def kgtype_search_status(conn, space_id: str) -> dict:
         f"WHERE mapping_type = 'kgtype' AND index_name = $1", KGTYPE_INDEX_NAME)
     vector_index = bool(vec_row) and vec_table
     fts_index = bool(fts_row) and fts_table
+    n_maps, with_doc = await _documentation_state(conn, space_id)
     return {
         "vector_index": vector_index,
         "fts_index": fts_index,
         "mappings": int(mappings),
         "mappings_expected": EXPECTED_MAPPINGS,
         "ready": vector_index and fts_index and mappings >= EXPECTED_MAPPINGS,
+        "documentation": n_maps > 0 and with_doc == n_maps,
     }
 
 
@@ -305,31 +307,84 @@ async def _enqueue_existing_types(conn, space_id: str) -> int:
     return queued
 
 
-async def provision_kgtype_search(conn, space_id: str) -> dict:
+PROP_DOC_CONTENT = "http://vital.ai/ontology/haley-ai-kg#hasKGDocumentContent"
+
+
+async def _documentation_state(conn, space_id: str) -> tuple:
+    """(kgtype mappings, how many of them include the linked documentation)."""
+    p = space_prefix(space_id)
+    row = await conn.fetchrow(
+        f"SELECT count(*) AS n, count(mp.property_id) AS with_doc FROM {p}_search_mapping m "
+        f"LEFT JOIN {p}_search_mapping_property mp ON mp.mapping_id = m.mapping_id "
+        f"  AND mp.property_uri = $2 AND mp.property_role = 'include' "
+        f"WHERE m.mapping_type = 'kgtype' AND m.index_name = $1",
+        KGTYPE_INDEX_NAME, PROP_DOC_CONTENT)
+    return int(row["n"]), int(row["with_doc"])
+
+
+async def _set_documentation(conn, space_id: str, include: bool) -> bool:
+    """Add (or remove) hasKGDocumentContent on every kgtype_default mapping, last
+    in order. True if anything changed. See `vectorization.kgtype_documentation`."""
+    p = space_prefix(space_id)
+    if include:
+        res = await conn.execute(
+            f"INSERT INTO {p}_search_mapping_property (mapping_id, property_uri, property_role, ordinal) "
+            f"SELECT m.mapping_id, $2, 'include', "
+            f"  coalesce((SELECT max(ordinal) FROM {p}_search_mapping_property x "
+            f"            WHERE x.mapping_id = m.mapping_id), 0) + 1 "
+            f"FROM {p}_search_mapping m WHERE m.mapping_type = 'kgtype' AND m.index_name = $1 "
+            f"ON CONFLICT (mapping_id, property_uri) DO NOTHING",
+            KGTYPE_INDEX_NAME, PROP_DOC_CONTENT)
+    else:
+        res = await conn.execute(
+            f"DELETE FROM {p}_search_mapping_property mp USING {p}_search_mapping m "
+            f"WHERE mp.mapping_id = m.mapping_id AND m.mapping_type = 'kgtype' "
+            f"AND m.index_name = $1 AND mp.property_uri = $2",
+            KGTYPE_INDEX_NAME, PROP_DOC_CONTENT)
+    return not res.endswith(" 0")
+
+
+async def provision_kgtype_search(conn, space_id: str,
+                                  include_documentation: Optional[bool] = None) -> dict:
     """Give an existing space KG type search, idempotently.
 
     In one transaction, serialized per space by an advisory lock: create
     whatever of the `kgtype_default` vector index, FTS index and four mappings
     is missing (the `ensure_*` functions skip what exists, so a re-run creates
     nothing and no duplicate mappings), then queue the space's existing KG type
-    objects for indexing — only when something was created. Returns
-    `{created: bool, before, after, queued}`; raises on failure (nothing is
-    kept: the transaction rolls back).
+    objects for indexing — only when something was created or changed.
+
+    `include_documentation` True / False adds / removes the types' linked
+    documentation (`hasKGDocumentContent` through `Edge_hasKGEdge`) in their
+    search text, on every kgtype mapping; None leaves it as it is.
+
+    Returns `{created, documentation_changed, before, after, queued}`; raises on
+    failure (nothing is kept: the transaction rolls back).
     """
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))",
                            f"vg:kgtype_search_setup:{space_id}")
         before = await kgtype_search_status(conn, space_id)
-        if before["ready"]:
-            return {"created": False, "before": before, "after": before, "queued": 0}
-        if not await ensure_kgtype_index(conn, space_id):
-            raise RuntimeError(f"could not create the {KGTYPE_INDEX_NAME} vector index")
-        if not await ensure_kgtype_fts_index(conn, space_id):
-            raise RuntimeError(f"could not create the {KGTYPE_INDEX_NAME} FTS index")
-        if not await ensure_kgtype_mappings(conn, space_id):
-            raise RuntimeError(f"could not create the {KGTYPE_INDEX_NAME} search mappings")
+        created = False
+        if not before["ready"]:
+            if not await ensure_kgtype_index(conn, space_id):
+                raise RuntimeError(f"could not create the {KGTYPE_INDEX_NAME} vector index")
+            if not await ensure_kgtype_fts_index(conn, space_id):
+                raise RuntimeError(f"could not create the {KGTYPE_INDEX_NAME} FTS index")
+            if not await ensure_kgtype_mappings(conn, space_id):
+                raise RuntimeError(f"could not create the {KGTYPE_INDEX_NAME} search mappings")
+            created = True
+        doc_changed = False
+        if include_documentation is not None:
+            doc_changed = await _set_documentation(conn, space_id, include_documentation)
         after = await kgtype_search_status(conn, space_id)
         if not after["ready"]:
             raise RuntimeError(f"KG type search incomplete after setup: {after}")
-        queued = await _enqueue_existing_types(conn, space_id)
-    return {"created": True, "before": before, "after": after, "queued": queued}
+        queued = 0
+        if created or doc_changed:
+            queued = await _enqueue_existing_types(conn, space_id)
+    if doc_changed:
+        from vitalgraph.vectorization.kgtype_documentation import forget
+        forget(space_id)
+    return {"created": created, "documentation_changed": doc_changed,
+            "before": before, "after": after, "queued": queued}

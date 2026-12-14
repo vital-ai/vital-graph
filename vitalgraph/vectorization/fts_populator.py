@@ -336,6 +336,10 @@ async def _process_fts_batch(
     props_map = await fetch_literal_properties_batch(
         conn, space_id, subject_uuids, context_uuid,
     )
+    # A KG type's linked documentation, when the mapping includes it.
+    from .kgtype_documentation import add_linked_documentation, wants_documentation
+    if wants_documentation(mapping_rule):
+        await add_linked_documentation(conn, space_id, props_map, subject_uuids, context_uuid)
 
     # 2. Batch-resolve type descriptions if needed
     desc_map: Dict = {}
@@ -432,6 +436,12 @@ async def update_subject_fts(
     try:
         # Fetch properties
         props = await fetch_literal_properties(conn, space_id, subject_uuid, context_uuid)
+        # A KG type's linked documentation, when the mapping includes it.
+        from .kgtype_documentation import add_linked_documentation, wants_documentation
+        if wants_documentation(mapping_rule):
+            _m = {subject_uuid: props}
+            await add_linked_documentation(conn, space_id, _m, [subject_uuid], context_uuid)
+            props = _m[subject_uuid]
         fts_table = SparqlSQLSchema.fts_table_name(space_id, index_name)
 
         # Resolve type description if needed

@@ -183,7 +183,8 @@ class KGTypeSearchSetupResponse(ResultStatus):
     search mappings (`/kgtypes/search`, `vg:` search functions over types, and
     `/kgprototypes/search` read them). GET: FOUND when ready, NOT_FOUND when any
     part is missing. POST: CREATED when the setup created something (and queued
-    the space's existing types for indexing), ALREADY_EXISTS when it was ready."""
+    the space's existing types for indexing), UPDATED when only the
+    documentation switch changed (types re-queued), ALREADY_EXISTS otherwise."""
     status: OperationStatus = Field(OperationStatus.FOUND)
     space_id: str
     vector_index: bool = False
@@ -191,4 +192,5 @@ class KGTypeSearchSetupResponse(ResultStatus):
     mappings: int = 0
     mappings_expected: int = 4
     ready: bool = False
+    documentation: bool = Field(False, description="Types' linked documentation is in their search text")
     queued_subjects: int = Field(0, description="Existing KG type objects queued for indexing (POST)")

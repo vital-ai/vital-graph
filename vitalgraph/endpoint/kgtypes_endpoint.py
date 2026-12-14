@@ -299,11 +299,15 @@ class KGTypesEndpoint:
         )
         async def post_kgtype_search_setup(
             space_id: str = Query(..., description="Space ID"),
+            include_documentation: Optional[bool] = Query(
+                None, description="true / false: include / exclude each type's linked documentation "
+                                  "(KGDocument via Edge_hasKGEdge) in its search text; omit to leave as is"),
             current_user: Dict = Depends(self.auth_dependency),
         ):
             require_system_space_write(current_user, space_id)
             require_space_write(current_user, space_id)
-            return await self._kgtype_search_setup(space_id, provision=True)
+            return await self._kgtype_search_setup(space_id, provision=True,
+                                                   include_documentation=include_documentation)
 
         # POST /api/graphs/kgtypes - Create new KG types
         @self.router.post(
@@ -360,7 +364,8 @@ class KGTypesEndpoint:
             require_space_write(current_user, space_id)
             return await self._delete_kgtypes(space_id, self._types_graph(space_id), uri, uri_list, request.data if request else None, current_user)
     
-    async def _kgtype_search_setup(self, space_id: str, provision: bool) -> KGTypeSearchSetupResponse:
+    async def _kgtype_search_setup(self, space_id: str, provision: bool,
+                                   include_documentation: Optional[bool] = None) -> KGTypeSearchSetupResponse:
         from ..kg_impl.kgtype_index_setup import kgtype_search_status, provision_kgtype_search
         record = await self.space_manager.get_space_or_load(space_id)
         if not record:
@@ -377,14 +382,19 @@ class KGTypesEndpoint:
                     space_id=space_id, **st,
                     message="" if st["ready"] else "KG type search is not set up in this space")
             try:
-                r = await provision_kgtype_search(conn, space_id)
+                r = await provision_kgtype_search(conn, space_id, include_documentation)
             except Exception as e:
                 self.logger.error("KG type search setup failed for %s: %s", space_id, e)
                 return KGTypeSearchSetupResponse(status=OperationStatus.STORE_FAILED, space_id=space_id,
                                                  message=f"KG type search setup failed: {e}")
-        if not r["created"]:
+        if not r["created"] and not r["documentation_changed"]:
             return KGTypeSearchSetupResponse(status=OperationStatus.ALREADY_EXISTS, space_id=space_id,
                                              **r["after"], message="KG type search already set up")
+        if not r["created"]:
+            state = "included" if r["after"]["documentation"] else "excluded"
+            return KGTypeSearchSetupResponse(
+                status=OperationStatus.UPDATED, space_id=space_id, **r["after"], queued_subjects=r["queued"],
+                message=f"Type documentation now {state}; {r['queued']} type objects queued for re-indexing")
         return KGTypeSearchSetupResponse(
             status=OperationStatus.CREATED, space_id=space_id, **r["after"], queued_subjects=r["queued"],
             message=f"KG type search set up; {r['queued']} existing type objects queued for indexing")
@@ -1121,6 +1131,12 @@ class KGTypesEndpoint:
                 backend=backend_adapter, space_id=space_id, graph_id=graph_id,
                 type_uri=type_uri,
             )
+            if deleted:
+                # The type's text may include this documentation; nothing left
+                # in the graph leads the index worker back to the type.
+                from ..vectorization.kgtype_documentation import schedule_rederive
+                schedule_rederive(getattr(self.space_manager, "db_impl", None),
+                                  space_id, graph_id, [type_uri])
             return KGTypeDocumentationDeleteResponse(
                 status=OperationStatus.DELETED if deleted else OperationStatus.NO_OP,
                 message="Documentation deleted" if deleted else "No documentation to delete",

@@ -470,6 +470,8 @@ export interface KGTypeSearchSetupResponse extends VitalGraphResponse {
   mappings: number;
   mappings_expected: number;
   ready: boolean;
+  /** Types' linked documentation (KGDocument via Edge_hasKGEdge) is in their search text. */
+  documentation: boolean;
   /** Existing KG type objects queued for indexing (setup only). */
   queued_subjects: number;
 }

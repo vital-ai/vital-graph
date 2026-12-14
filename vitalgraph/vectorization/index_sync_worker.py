@@ -139,6 +139,15 @@ async def resolve(conn, space_id: str, context_uuid: uuid.UUID,
             extra = {r["slot"] for r in await conn.fetch(
                 _geo_slots_of_edges_sql(quad), context_uuid, upsert)}
         upsert += [s for s in extra if s not in present]
+    # KG TYPES DEPEND ON THEIR DOCUMENTATION when a kgtype mapping includes it
+    # (`kgtype_documentation`): a document edited, or its Edge_hasKGEdge added,
+    # changes no quad of the type. Looked up over ALL the subjects, present or
+    # not, so a deleted document whose edge remains still reaches its type.
+    from .kgtype_documentation import documented_types
+    if subject_uuids:
+        types = await documented_types(conn, space_id, context_uuid, list(subject_uuids))
+        have = set(upsert)
+        upsert += [t for t in types if t not in have]
     return upsert, absent
 
 

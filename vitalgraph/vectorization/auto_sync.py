@@ -172,6 +172,12 @@ async def _plan_vectors(
     opted_out = await vector_opt_outs(conn, space_id, subject_uuids, context_uuid)
 
     plans: List[_VectorPlan] = []
+    # KG types' linked documentation, fetched once and kept APART from
+    # `props_by_subject` (shared by every index): only a rule that includes it
+    # gets it, so an index built from "all properties" is unaffected
+    # (`kgtype_documentation`).
+    docs_by_subject: Dict = {}
+    documented: set = set()
     # Process each index
     for row in rows:
         idx_name = row["index_name"]
@@ -245,9 +251,22 @@ async def _plan_vectors(
                 if d:
                     type_desc[str(su)] = d
 
+        from vitalgraph.vectorization.kgtype_documentation import (
+            add_linked_documentation, wants_documentation)
+        want_docs = [su for _k, (su, rule, _mt) in rules.items()
+                     if wants_documentation(rule) and str(su) not in documented]
+        if want_docs:
+            fetched: Dict = {}
+            await add_linked_documentation(conn, space_id, fetched, want_docs, context_uuid)
+            for k, v in fetched.items():
+                docs_by_subject[str(k)] = v
+            documented.update(str(su) for su in want_docs)
+
         for _k, (subj_uuid, rule, _mt) in rules.items():
             desc = type_desc.get(str(subj_uuid))
             props = props_by_subject.get(subj_uuid)
+            if wants_documentation(rule) and docs_by_subject.get(str(subj_uuid)):
+                props = list(props or []) + docs_by_subject[str(subj_uuid)]
             if rule.source_type == "type_description":
                 # Built from the type alone, as the populator does: no
                 # description is no text, and the subject's own properties do

@@ -56,6 +56,34 @@ for `sp_kg_types`).
   has `mode: "name"`, hits have no score, and `message` says the index is
   missing.
 
+### Including a type's documentation
+
+A type's documentation is a `KGDocument` linked from the type by an
+`Edge_hasKGEdge`. `PUT /kgtypes/documentation` writes it that way, and so can
+`/objects`. To make its text searchable as part of the type, switch it on per
+space. It is off by default:
+
+```python
+await client.kgtypes.setup_search("acct_space", include_documentation=True)   # False switches it off
+```
+
+```typescript
+await client.kgtypes.setupSearch('acct_space', { includeDocumentation: true });
+```
+
+**What the switch does:**
+- It adds (or removes) `hasKGDocumentContent` as the last property of the
+  space's kgtype mappings, and re-queues every type. The result is `updated`.
+- After that, writing, editing or deleting the documentation re-indexes its
+  type, whether through `/kgtypes/documentation` or `/objects` (the document, or
+  its edge).
+- `GET /kgtypes/search-setup` reports the setting as `documentation`.
+- Long documentation is embedded only up to the model's input limit. Name and
+  descriptions come first, so they always count. Full-text search covers all of
+  it.
+
+### Searching one graph
+
 One setup covers every graph in the space. Scope a search to one graph (for
 example one account's types graph) with `GRAPH`:
 

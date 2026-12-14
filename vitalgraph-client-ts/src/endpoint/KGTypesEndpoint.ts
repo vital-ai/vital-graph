@@ -153,9 +153,13 @@ export class KGTypesEndpoint extends BaseEndpoint {
   }
 
   /** Give the space KG type search, idempotently: `created` (existing types queued
-   * for indexing) or `already_exists`. */
-  async setupSearch(spaceId: string): Promise<KGTypeSearchSetupResponse> {
+   * for indexing) or `already_exists`. `includeDocumentation` true / false includes /
+   * excludes each type's linked documentation in its search text (`updated` when only
+   * that changed); omitted leaves it as it is. */
+  async setupSearch(spaceId: string, options: { includeDocumentation?: boolean } = {}): Promise<KGTypeSearchSetupResponse> {
     validateRequired({ space_id: spaceId });
-    return this.request('POST', '/api/graphs/kgtypes/search-setup', { params: { space_id: spaceId } });
+    return this.request('POST', '/api/graphs/kgtypes/search-setup', {
+      params: { space_id: spaceId, include_documentation: options.includeDocumentation },
+    });
   }
 }

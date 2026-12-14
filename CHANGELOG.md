@@ -63,6 +63,14 @@ Run as the role that owns the tables (`vitalgraph_user` on production).
 - `GET` on the same path reports whether the space is ready.
 - Clients: Python `kgtypes.setup_search` / `get_search_setup`, TS
   `kgtypes.setupSearch` / `getSearchSetup`.
+- **A type's documentation can be part of its search text:**
+  `include_documentation=true` on the setup call, off by default.
+  - Turning it on adds `hasKGDocumentContent` to the space's kgtype mappings
+    and re-queues the types. The result is `updated`.
+  - A type is re-indexed when its documentation (a `KGDocument` linked by
+    `Edge_hasKGEdge`) is written, edited or deleted, through
+    `/kgtypes/documentation` or `/objects`.
+  - The bulk populate and reindex paths include it too.
 
 ### Changed — behaviour a caller will see
 

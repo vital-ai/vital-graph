@@ -218,6 +218,16 @@ class ObjectsImpl:
                     "Objects changed prototype while being deleted; not deleted")
             
             self.logger.info(f"Successfully deleted {result} objects")
+            if result:
+                # A deleted Edge_hasKGEdge may have linked a KG type to its
+                # documentation; the type's search text may include it, and
+                # nothing left in the graph leads the index worker back to it.
+                from ...vectorization.kgtype_documentation import (
+                    edge_sources_in, schedule_rederive)
+                sources = edge_sources_in(existing_quads)
+                if sources:
+                    schedule_rederive(getattr(self.space_manager, "db_impl", None),
+                                      space_id, graph_id, sources)
             return result
             
         except Exception as e:

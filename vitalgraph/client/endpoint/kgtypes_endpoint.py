@@ -747,21 +747,30 @@ class KGTypesEndpoint(BaseEndpoint):
         FTS index and mappings). status FOUND when ready, NOT_FOUND otherwise."""
         return await self._search_setup("GET", space_id)
 
-    async def setup_search(self, space_id: str) -> KGTypeSearchSetupResponse:
+    async def setup_search(self, space_id: str,
+                           include_documentation: Optional[bool] = None) -> KGTypeSearchSetupResponse:
         """Give `space_id` KG type search, idempotently: creates what is missing and
         queues the space's existing KG types for indexing (CREATED), or changes
-        nothing when already set up (ALREADY_EXISTS). sp_kg_types has it already."""
-        return await self._search_setup("POST", space_id)
+        nothing when already set up (ALREADY_EXISTS). sp_kg_types has it already.
 
-    async def _search_setup(self, method: str, space_id: str) -> KGTypeSearchSetupResponse:
+        `include_documentation` True / False: include / exclude each type's linked
+        documentation (KGDocument via Edge_hasKGEdge) in its search text (UPDATED
+        when only that changed; types are re-queued). None leaves it as it is."""
+        return await self._search_setup("POST", space_id, include_documentation)
+
+    async def _search_setup(self, method: str, space_id: str,
+                            include_documentation: Optional[bool] = None) -> KGTypeSearchSetupResponse:
         self._check_connection()
         validate_required_params(space_id=space_id)
         try:
             url = f"{self._get_server_url()}/api/graphs/kgtypes/search-setup"
-            response = await self._make_authenticated_request(method, url, params={"space_id": space_id})
+            params = {"space_id": space_id}
+            if include_documentation is not None:
+                params["include_documentation"] = "true" if include_documentation else "false"
+            response = await self._make_authenticated_request(method, url, params=params)
             data = response.json()
             fields = ("space_id", "vector_index", "fts_index", "mappings", "mappings_expected",
-                      "ready", "queued_subjects")
+                      "ready", "documentation", "queued_subjects")
             return build_success_response(
                 KGTypeSearchSetupResponse, status_code=200, status=data.get("status"),
                 message=data.get("message", ""), **{k: data[k] for k in fields if k in data})

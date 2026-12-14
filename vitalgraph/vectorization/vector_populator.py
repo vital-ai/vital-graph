@@ -318,6 +318,10 @@ async def _process_batch(
     props_map = await fetch_literal_properties_batch(
         conn, space_id, subject_uuids, context_uuid,
     )
+    # A KG type's linked documentation, when the mapping includes it.
+    from .kgtype_documentation import add_linked_documentation, wants_documentation
+    if wants_documentation(mapping_rule):
+        await add_linked_documentation(conn, space_id, props_map, subject_uuids, context_uuid)
 
     # 1b. If type description is needed, batch-resolve type URIs and descriptions
     type_desc_map: Dict = {}  # subject_uuid → description text
@@ -424,6 +428,12 @@ async def update_subject_vector(
 
         # Fetch properties
         props = await fetch_literal_properties(conn, space_id, subject_uuid, context_uuid)
+        # A KG type's linked documentation, when the mapping includes it.
+        from .kgtype_documentation import add_linked_documentation, wants_documentation
+        if wants_documentation(mapping_rule):
+            _m = {subject_uuid: props}
+            await add_linked_documentation(conn, space_id, _m, [subject_uuid], context_uuid)
+            props = _m[subject_uuid]
 
         # Resolve type description if needed
         type_desc: Optional[str] = None
