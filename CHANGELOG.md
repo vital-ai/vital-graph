@@ -109,6 +109,21 @@ Run as the role that owns the tables (`vitalgraph_user` on production).
   conflict is HTTP 200 `already_exists`. The Python client no longer reports
   `created=True` for it.
 
+### Dependencies
+
+- **Jena sidecar:** `jackson-databind` 2.18.10 → 2.18.11 (two denial-of-service
+  advisories). The sidecar does not use the affected features, polymorphic type
+  IDs or object-identity forward references, but it is the one flagged
+  dependency that runs in production.
+- **`frontend/` and `vitalgraph-client-ts/` lockfiles** refreshed within the
+  existing ranges (no `package.json` changes):
+  - `react-router` 7.18.7, `vite` 6.4.6 / 7.3.8, `vitest` 4.1.12 (frontend);
+  - `cross-spawn`, `source-map-js`, `fast-uri`, `handlebars`,
+    `brace-expansion`, `minimatch`, `typescript-eslint`.
+- **Still open, needing a major version:** `deepmerge-ts` (via
+  `flowbite-react`), and the client's `vitest` 3.x chain (`tinypool`,
+  `@vitest/mocker`).
+
 ### Fixed
 
 - `/objects` update ran its delete outside its own transaction (not atomic).
