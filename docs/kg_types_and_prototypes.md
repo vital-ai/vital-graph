@@ -56,6 +56,16 @@ for `sp_kg_types`).
   has `mode: "name"`, hits have no score, and `message` says the index is
   missing.
 
+### Ranking in hybrid mode
+
+Hybrid type search, and hybrid prototype search, which ranks the same types,
+adds a **name term** to each type's score: 0.15 × the share of the type name's
+word stems that appear in the query. For example, "killing someone" against
+`Killing` scores 1.0, and against `Suicide_attack` 0. A type's name is its
+strongest relevance signal, and the long descriptions otherwise dominate. On a
+labelled set of 24 everyday queries over FrameNet, this raised mean reciprocal
+rank from 0.61 to 0.75. Vector and full-text modes are unchanged.
+
 ### Including a type's documentation
 
 A type's documentation is a `KGDocument` linked from the type by an
@@ -123,6 +133,12 @@ to prototypes only through their type.
 
 Every call takes `space_id`, plus an optional `graph_id`. Without `graph_id`
 the space's types graph is used.
+
+Reads return the views (`prototypes`) and, by default, the stored objects as
+JSON quads (`results`), which an editor needs in order to save back.
+`include_results=false` (Python `include_results=False`, TS
+`includeResults: false`) returns the views only. For a page of 20 FrameNet
+frame prototypes that is 0.17 MB instead of 0.91 MB.
 
 **Writes replace the whole prototype.**
 - Send the prototype and everything it owns. The server writes only the

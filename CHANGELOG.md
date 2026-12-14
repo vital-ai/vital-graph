@@ -54,6 +54,17 @@ Run as the role that owns the tables (`vitalgraph_user` on production).
   pages honour `/space/:spaceId/kg-types/:id`.
 - Requires `vital-ai-haley-kg==0.1.27` (pinned).
 
+### Added — prototype reads
+
+- `include_results=false` on `GET /kgprototypes`, `/kgprototypes/entity` and
+  `/kgprototypes/frame` returns the views without the stored quads, about 5×
+  smaller. The default is unchanged. The UI list page and the KG type page panel
+  use it.
+- The prototype fetch forces custom query plans. After five runs the generic
+  plan made the slot-edge lookup about 4× slower (`issues/309` pattern). In an
+  interleaved A/B, the fetch SQL for a page of 20 frames went from a 41-43 ms
+  median to 33-36 ms.
+
 ### Added — KG type search on any space
 
 - `POST /api/graphs/kgtypes/search-setup?space_id=` creates what is missing of
@@ -73,6 +84,19 @@ Run as the role that owns the tables (`vitalgraph_user` on production).
   - The bulk populate and reindex paths include it too.
 
 ### Changed — behaviour a caller will see
+
+- **Hybrid type search ranks by the type's name as well.**
+  - `/kgtypes/search` and `/kgprototypes/search` with `hybrid` add 0.15 × the
+    share of the type name's stems found in the query. The returned score
+    includes it.
+  - On 24 labelled FrameNet queries, mean reciprocal rank went from 0.61 to
+    0.75 ("killing someone" → `Killing`, rank 11 → 1).
+  - Vector and full-text modes are unchanged.
+- **The KG Types page works in any space** (`/space/:spaceId/kg-types`):
+  - space switcher, and the type search state with a set-up button;
+  - links, create and Back stay in the space;
+  - after a delete while searching, the results refresh (the deleted row stayed
+    before).
 
 - **`POST /api/search-mappings` and `POST /api/fuzzy-mappings` return an
   existing mapping with the same (index, mapping type, type URI)** unchanged,

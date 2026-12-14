@@ -456,4 +456,40 @@ test.describe('KG Prototypes UI in an ordinary space', () => {
       `/space/${ACCT}/graph/${encodeURIComponent(CUSTOM_G)}/objects/${encodeURIComponent(A.cst)}`));
     await expect(page.getByTestId('object-detail')).toContainText(A.cst, { timeout: 10_000 });
   });
+
+  test("the KG Types page lists this space's types and stays in the space", async ({ page }) => {
+    await page.goto(`/space/${ACCT}/kg-types`);
+    await expect(page.getByTestId('kgtypes-page')).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId('kgtypes-space-note')).toContainText(TYPES_G);
+    const row = page.locator('[data-testid="type-row"]', { hasText: A_NAMES.ft });
+    await expect(row).toBeVisible({ timeout: 10_000 });
+    // Only this space's types graph: the custom graph's types are not listed
+    await expect(page.locator('[data-testid="type-row"]', { hasText: A_NAMES.cft })).toHaveCount(0);
+
+    await row.locator('button[title="View"]').click();
+    await expect(page).toHaveURL(new RegExp(`/space/${ACCT}/kg-types/${encodeURIComponent(A.ft)}`));
+    await expect(page.getByTestId('object-detail')).toContainText(A.ft, { timeout: 10_000 });
+    await page.getByRole('button', { name: /back/i }).first().click();
+    await expect(page).toHaveURL(new RegExp(`/space/${ACCT}/kg-types$`));
+  });
+
+  test('type search can be set up from the KG Types page', async ({ page }) => {
+    await page.goto(`/space/${ACCT}/kg-types`);
+    const setup = page.getByTestId('kgtypes-setup-search');
+    await expect(setup).toBeVisible({ timeout: 10_000 });
+    const resp = page.waitForResponse(r => r.url().includes('/api/graphs/kgtypes/search-setup')
+                                        && r.request().method() === 'POST');
+    await setup.click();
+    expect((await (await resp).json()).status).toBe('created');
+    await expect(setup).toHaveCount(0, { timeout: 10_000 });
+
+    // Full-text search now finds the space's type (the worker indexes it)
+    const search = page.getByPlaceholder(/Search types/);
+    await page.locator('select').filter({ hasText: 'Full-text' }).selectOption('fts');
+    await expect(async () => {
+      await search.fill('greeting');
+      await search.press('Enter');
+      await expect(page.locator('[data-testid="type-row"]', { hasText: A_NAMES.ft })).toBeVisible({ timeout: 2_000 });
+    }).toPass({ timeout: 30_000, intervals: [1_000, 2_000] });
+  });
 });

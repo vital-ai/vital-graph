@@ -146,7 +146,10 @@ export function ObjectDetailRenderer<T extends BaseRDFObject = BaseRDFObject>(pr
             size="sm"
             onClick={() => {
               if (config.spaceIdOverride) {
-                navigate(config.listRoute);
+                // The list of the space this object is in: a /space/:spaceId route
+                // names one other than the page's default.
+                navigate(spaceId && spaceId !== config.spaceIdOverride
+                  ? `/space/${spaceId}${config.listRoute}` : config.listRoute);
               } else {
                 const encodedGraphId = encodeURIComponent(graphId || '');
                 navigate(`/space/${spaceId}/graph/${encodedGraphId}${config.listRoute}`);
@@ -179,7 +182,7 @@ export function ObjectDetailRenderer<T extends BaseRDFObject = BaseRDFObject>(pr
             <>
               <Button
                 color="gray"
-                onClick={() => isCreateMode ? navigate(config.spaceIdOverride ? config.listRoute : `/space/${spaceId}/graph/${encodeURIComponent(graphId || '')}${config.listRoute}`) : setSearchParams({ mode: 'view' })}
+                onClick={() => isCreateMode ? navigate(config.spaceIdOverride ? (spaceId && spaceId !== config.spaceIdOverride ? `/space/${spaceId}${config.listRoute}` : config.listRoute) : `/space/${spaceId}/graph/${encodeURIComponent(graphId || '')}${config.listRoute}`) : setSearchParams({ mode: 'view' })}
               >
                 <HiX className="w-4 h-4 mr-2" />
                 Cancel

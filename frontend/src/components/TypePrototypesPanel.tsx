@@ -34,12 +34,12 @@ const TypePrototypesPanel: React.FC<Props> = ({ spaceId, typeUri, typeVitaltype,
       setError(null);
       try {
         if (kind === 'frame') {
-          const r = await vgClient.kgprototypes.getFramePrototypes(spaceId, { typeUri, graphId });
+          const r = await vgClient.kgprototypes.getFramePrototypes(spaceId, { typeUri, graphId, includeResults: false });
           if (!cancelled) setRows((r.prototypes || []).map(p => ({
             uri: p.frame_prototype_uri, label: p.name || shortenUri(p.frame_prototype_uri),
             detail: `${p.slots.length} slots, ${p.slots.filter(s => s.min >= 1).length} required`, kind: 'frame' as const })));
         } else if (kind === 'entity') {
-          const r = await vgClient.kgprototypes.getEntityPrototypes(spaceId, { typeUri, graphId });
+          const r = await vgClient.kgprototypes.getEntityPrototypes(spaceId, { typeUri, graphId, includeResults: false });
           if (!cancelled) setRows((r.prototypes || []).map(p => ({
             uri: p.entity_prototype_uri, label: p.name || shortenUri(p.entity_prototype_uri),
             detail: `${p.frames.length} frames`, kind: 'entity' as const })));

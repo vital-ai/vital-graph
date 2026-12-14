@@ -279,7 +279,8 @@ export function useObjectDetail<T extends BaseRDFObject = BaseRDFObject>(
 
       if (isCreateMode) {
         const listPath = config.spaceIdOverride
-          ? config.listRoute
+          ? (spaceId && spaceId !== config.spaceIdOverride
+              ? `/space/${spaceId}${config.listRoute}` : config.listRoute)
           : graphId
             ? `/space/${spaceId}/graph/${graphId}${config.listRoute}`
             : `/space/${spaceId}${config.listRoute}`;

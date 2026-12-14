@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useLatestRequest } from '../hooks/useLatestRequest';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
+import { vgClient } from '../services/ApiService';
 import { apiService } from '../services/ApiService';
 import {
   Alert, Badge, Button, Pagination, Select, Spinner, TextInput
@@ -13,6 +14,7 @@ import {
   type Quad, type GroupedEntity,
 } from '../utils/QuadUtils';
 import ConfirmDialog from '../components/ConfirmDialog';
+import { SP_KG_TYPES, kgTypePath, typesGraphOf } from '../utils/KGTypeLinks';
 
 interface KGType {
   uri: string;
@@ -39,13 +41,39 @@ const TABS: TabDef[] = [
   { key: 'role', label: 'Role Types', type_uri: 'http://vital.ai/ontology/haley-ai-kg#KGSlotRoleType' },
 ];
 
-const SP_KG_TYPES = 'sp_kg_types';
 
 const KGTypes: React.FC = () => {
   const navigate = useNavigate();
 
-  // Always use the centralized KG Types system space
-  const selectedSpace = SP_KG_TYPES;
+  // The space in the URL (`/space/:spaceId/kg-types`), else the centralized
+  // system space. Any space keeps types in its types graph (`/kgtypes`).
+  const { spaceId } = useParams<{ spaceId?: string }>();
+  const selectedSpace = spaceId || SP_KG_TYPES;
+  const isSystem = selectedSpace === SP_KG_TYPES;
+  const [spaceInput, setSpaceInput] = useState(selectedSpace);
+  useEffect(() => { setSpaceInput(selectedSpace); }, [selectedSpace]);
+  const listPath = (s: string) => (s === SP_KG_TYPES ? '/kg-types' : `/space/${encodeURIComponent(s)}/kg-types`);
+
+  // Whether this space has KG type search (full-text / vector / hybrid need it;
+  // keyword search works anywhere). `sp_kg_types` has it from creation.
+  const [searchSetup, setSearchSetup] = useState<{ ready: boolean; documentation: boolean } | null>(null);
+  const [settingUp, setSettingUp] = useState(false);
+  const loadSearchSetup = useCallback(async () => {
+    try {
+      const r = await vgClient.kgtypes.getSearchSetup(selectedSpace);
+      setSearchSetup({ ready: !!r.ready, documentation: !!r.documentation });
+    } catch { setSearchSetup(null); }
+  }, [selectedSpace]);
+  useEffect(() => { loadSearchSetup(); }, [loadSearchSetup]);
+  const setUpSearch = async () => {
+    setSettingUp(true);
+    try {
+      const r = await vgClient.kgtypes.setupSearch(selectedSpace);
+      if (r.status === 'store_failed' || r.error_code) setError(r.message || 'Search setup failed.');
+      await loadSearchSetup();
+    } catch (e) { setError(`Search setup failed: ${e}`); }
+    finally { setSettingUp(false); }
+  };
 
   const [activeTab, setActiveTab] = useState<TabKey>('all');
   const [kgTypes, setKGTypes] = useState<KGType[]>([]);
@@ -119,6 +147,12 @@ const KGTypes: React.FC = () => {
 
   useEffect(() => { fetchKGTypes(); }, [fetchKGTypes]);
 
+  // A different space: start from its first page, no search.
+  useEffect(() => {
+    setCurrentPage(1); setSearchTerm(''); setCommittedSearch('');
+    setSearchResults(null); setSearchTotalCount(0);
+  }, [selectedSpace]);
+
   // Server-side search with pagination
   const executeSearch = useCallback(async () => {
     if (!selectedSpace || !committedSearch.trim()) {
@@ -190,7 +224,9 @@ const KGTypes: React.FC = () => {
     try {
       await apiService.deleteKGType(selectedSpace, t.uri);
       setDeletingType(null);
-      await fetchKGTypes();
+      // The list fetch is skipped while a search is active: refresh what is shown.
+      if (committedSearch.trim()) await executeSearch();
+      else await fetchKGTypes();
     } catch {
       setError('Failed to delete KG type.');
       setDeletingType(null);
@@ -199,7 +235,7 @@ const KGTypes: React.FC = () => {
 
   return (
     <div className="space-y-6" data-testid="kgtypes-page">
-      <NavigationBreadcrumb spaceId={SP_KG_TYPES} currentPageName="KG Types" currentPageIcon={KGTypesIcon} />
+      <NavigationBreadcrumb spaceId={selectedSpace} currentPageName="KG Types" currentPageIcon={KGTypesIcon} />
 
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -213,15 +249,36 @@ const KGTypes: React.FC = () => {
           )}
         </div>
         {hasSelection && (
-          <Button size="sm" color="blue" onClick={() => navigate(`/kg-types/new?mode=create`)}>
+          <Button size="sm" color="blue" onClick={() => navigate(`${listPath(selectedSpace)}/new?mode=create`)}>
             <HiPlus className="mr-1.5 h-4 w-4" />Add Type
           </Button>
         )}
       </div>
 
-      {/* System space indicator */}
-      <div className="text-xs text-gray-500 dark:text-gray-400">
-        Centralized type definitions stored in <code className="bg-gray-100 dark:bg-gray-700 px-1 rounded">sp_kg_types</code>
+      {/* Which space, and its type search */}
+      <div className="flex flex-col md:flex-row md:items-end gap-2">
+        <div className="w-full md:w-56">
+          <label className="text-xs text-gray-500">Space</label>
+          <TextInput sizing="sm" value={spaceInput} data-testid="kgtypes-space-input"
+                     onChange={e => setSpaceInput(e.target.value)}
+                     onKeyDown={e => { if (e.key === 'Enter') navigate(listPath(spaceInput.trim() || SP_KG_TYPES)); }} />
+        </div>
+        <Button size="sm" color="light" onClick={() => navigate(listPath(spaceInput.trim() || SP_KG_TYPES))}>Open</Button>
+        <div className="text-xs text-gray-500 dark:text-gray-400 md:ml-2" data-testid="kgtypes-space-note">
+          {isSystem
+            ? <>Centralized type definitions stored in <code className="bg-gray-100 dark:bg-gray-700 px-1 rounded">sp_kg_types</code></>
+            : <>Types in <code className="bg-gray-100 dark:bg-gray-700 px-1 rounded">{typesGraphOf(selectedSpace)}</code></>}
+          {searchSetup && !searchSetup.ready && (
+            <span className="ml-2">
+              · Type search is not set up here (keyword search still works){' '}
+              <Button size="xs" color="light" className="inline-flex ml-1" disabled={settingUp}
+                      onClick={setUpSearch} data-testid="kgtypes-setup-search">
+                {settingUp ? 'Setting up…' : 'Set up type search'}
+              </Button>
+            </span>
+          )}
+          {searchSetup?.ready && searchSetup.documentation && <span className="ml-2">· Search includes type documentation</span>}
+        </div>
       </div>
 
       {/* Tabs */}
@@ -356,7 +413,7 @@ const KGTypes: React.FC = () => {
                     <td className="px-4 py-2.5">
                       <div className="flex gap-1">
                         <button
-                          onClick={() => navigate(`/kg-types/${encodeURIComponent(t.uri)}?mode=view`)}
+                          onClick={() => navigate(kgTypePath(selectedSpace, t.uri))}
                           className="p-1 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-400 hover:text-blue-500 transition-colors" title="View"
                         >
                           <HiEye className="h-4 w-4" />

@@ -1,4 +1,4 @@
-import { test, expect, request } from '@playwright/test';
+import { test, expect, request, type Page } from '@playwright/test';
 import { ADMIN_USER, ADMIN_PASS } from '../seed-constants';
 import { termValue } from '../nquads';
 
@@ -25,26 +25,16 @@ async function cleanupCrudType() {
   const { access_token } = await loginResp.json();
   const headers = { Authorization: `Bearer ${access_token}` };
 
-  // List all KG types in the system space
-  const listResp = await ctx.get('/api/graphs/kgtypes', {
-    params: { space_id: SP_KG_TYPES, page_size: 100 },
+  // Find our type by a keyword search on its name: the system space can hold
+  // thousands of types (a loaded ontology), so the first page of the plain
+  // list does not contain it and a page-scan cleanup left copies behind.
+  const searchResp = await ctx.get('/api/graphs/kgtypes/search', {
+    params: { space_id: SP_KG_TYPES, q: CRUD_TYPE_NAME, search_mode: 'keyword', page_size: 1000 },
     headers,
   });
-  const data = await listResp.json();
-  const quads = data.results || [];
-
-  // Find subjects whose hasName matches our test type
-  const urisToDelete = new Set<string>();
-  for (const q of quads) {
-    const s = String(q.s || '').replace(/^<|>$/g, '');
-    const p = String(q.p || '').replace(/^<|>$/g, '');
-    // Not a quote strip: a literal now carries `^^<xsd:string>`, which would
-    // make this comparison match nothing and skip the cleanup in silence.
-    const o = termValue(q.o);
-    if (p === HAS_NAME && o === CRUD_TYPE_NAME) {
-      urisToDelete.add(s);
-    }
-  }
+  const found = ((await searchResp.json()).types || []) as Array<{ uri?: string; name?: string }>;
+  const urisToDelete = new Set<string>(
+    found.filter(t => t.uri && termValue(t.name ?? '') === CRUD_TYPE_NAME).map(t => t.uri as string));
 
   for (const uri of urisToDelete) {
     await ctx.delete('/api/graphs/kgtypes', {
@@ -53,6 +43,23 @@ async function cleanupCrudType() {
     });
   }
   await ctx.dispose();
+}
+
+/**
+ * The KG Types list, narrowed to our type by a keyword search. `sp_kg_types`
+ * can hold thousands of types (a loaded ontology), so the type is not on the
+ * first page of the unfiltered list; keyword search (SPARQL CONTAINS) needs no
+ * index and finds it however large the space is.
+ */
+async function openTypeRow(page: Page) {
+  await page.goto('/kg-types');
+  await expect(page.locator('[data-testid="kgtypes-page"]')).toBeVisible({ timeout: 10_000 });
+  const search = page.getByPlaceholder(/Search types/);
+  await search.fill(CRUD_TYPE_NAME);
+  await search.press('Enter');
+  const row = page.locator('[data-testid="type-row"]', { hasText: CRUD_TYPE_NAME });
+  await expect(row).toBeVisible({ timeout: 10_000 });
+  return row;
 }
 
 test.describe('KG Types CRUD', () => {
@@ -93,23 +100,12 @@ test.describe('KG Types CRUD', () => {
   });
 
   test('new type appears in the types list', async ({ page }) => {
-    await page.goto('/kg-types');
-    await expect(page.locator('[data-testid="kgtypes-page"]')).toBeVisible({ timeout: 10_000 });
-
-    // Wait for table rows to render
-    await expect(page.locator('[data-testid="type-row"]').first()).toBeVisible({ timeout: 10_000 });
-
-    // Verify type name appears. Same 10 s budget as the first-row wait above —
-    // the old 5 s was thin under full-suite load next to Docker + PostgreSQL.
-    await expect(page.locator('[data-testid="type-row"]', { hasText: CRUD_TYPE_NAME })).toBeVisible({ timeout: 10_000 });
+    await openTypeRow(page);
   });
 
   test('update the type via the UI', async ({ page }) => {
-    await page.goto('/kg-types');
-    await expect(page.locator('[data-testid="type-row"]').first()).toBeVisible({ timeout: 10_000 });
-
     // Click the View button on the row with our type
-    const typeRow = page.locator('[data-testid="type-row"]', { hasText: CRUD_TYPE_NAME });
+    const typeRow = await openTypeRow(page);
     await typeRow.locator('button[title="View"]').click();
 
     // Wait for detail page
@@ -133,12 +129,8 @@ test.describe('KG Types CRUD', () => {
   });
 
   test('delete the type via the UI', async ({ page }) => {
-    await page.goto('/kg-types');
-    await expect(page.locator('[data-testid="type-row"]').first()).toBeVisible({ timeout: 10_000 });
-
     // Click the Delete (trash) button on the row with our type
-    const typeRow = page.locator('[data-testid="type-row"]', { hasText: CRUD_TYPE_NAME });
-    await expect(typeRow).toBeVisible({ timeout: 5_000 });
+    const typeRow = await openTypeRow(page);
     await typeRow.locator('button[title="Delete"]').click();
 
     // Confirm modal
@@ -149,7 +141,7 @@ test.describe('KG Types CRUD', () => {
     // Click Delete in the modal
     await modal.getByRole('button', { name: /delete/i }).first().click();
 
-    // Type should be removed from the list
+    // Type should be removed from the (still filtered) results
     await expect(
       page.locator('[data-testid="type-row"]', { hasText: CRUD_TYPE_NAME })
     ).not.toBeVisible({ timeout: 5_000 });

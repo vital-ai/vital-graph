@@ -57,6 +57,7 @@ const KGPrototypes: React.FC = () => {
     try {
       const r = await vgClient.kgprototypes.listPrototypes(space, {
         kind, graphId: graph || undefined, pageSize, offset: (page - 1) * pageSize,
+        includeResults: false,   // the list shows views; the stored quads are the editor's
       });
       if (isStale()) return;
       if (r.status === 'query_failed' || r.error_code) {
