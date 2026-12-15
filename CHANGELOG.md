@@ -2,22 +2,37 @@
 
 Notable changes per release. Dates are the release date, not the first commit.
 
-## Unreleased
+## 0.0.51 — 2026-12-15
 
-New: **KG prototypes**, which say how a type is composed (ordered frames and
-slots, with cardinality and constraints; several per type). They come with a
-read / write / search API, Python and TS clients, and UI pages. **KG type search
-can now be set up on any space** in one idempotent call. Search and fuzzy
-mappings are unique per (index, mapping type, type URI). Plus fixes to
-concurrent `/objects` writes (`357`, `358`) and an entity lock (`173`). Guide:
-`docs/kg_types_and_prototypes.md`.
+22 commits since 0.0.50.
+
+New: **KG prototypes**, which say how a type is composed: ordered frames and
+slots, with cardinality and constraints, several per type. They come with a
+read / write / search API, Python and TS clients, and UI pages.
+
+Also:
+- **KG type search can be set up on any space** in one idempotent call.
+  Optionally it includes each type's documentation.
+- **`/kgtypes` reads take a `graph_id`**, for example one account's types graph
+  in a shared space, with the same scoring.
+- **Hybrid type search ranks by the type's name.**
+- Search and fuzzy mappings are unique per (index, mapping type, type URI).
+- `/objects` writes to `sp_kg_types` need admin.
+- Fixes to concurrent `/objects` writes (`357`, `358`) and an entity lock (`173`).
+
+The TypeScript client 0.1.8 carries the same additions.
+
+Guide: `docs/kg_types_and_prototypes.md`. **Before deploying, read §Per install:
+it has one required step, after the server.**
 
 ### Per install
 
 Run as the role that owns the tables (`vitalgraph_user` on production).
 
-1. `scripts/migrate_mapping_key_unique.py --all`, then `--apply`. It can run
-   before or after deploying the server.
+1. `scripts/migrate_mapping_key_unique.py --all`, then `--apply`, **after the
+   new server is serving**. It is correct in either order, but with the old
+   server still running, the new unique indexes would turn its repeated mapping
+   creates into 500s.
    - The dry run lists each space's duplicate search / fuzzy mappings and the
      missing unique indexes.
    - `--apply`, per space in one locked transaction:
