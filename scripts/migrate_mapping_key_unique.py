@@ -27,10 +27,15 @@ transaction, with both mapping tables locked against writes:
     the kept mapping was disabled.
   * then the unique indexes are created.
 
-Order against the deploy does not matter: the code serializes mapping creates
-under an advisory lock and returns an existing mapping instead of inserting, so
-an unmigrated space gets no NEW duplicates; the index makes that hold for any
-writer.
+RUN IT AFTER THE NEW SERVER IS SERVING (0.0.51 or later), not before.
+  * The new code needs no migration first. It serializes mapping creates under
+    an advisory lock and returns an existing mapping instead of inserting, so an
+    unmigrated space gets no NEW duplicates. The index then makes that hold for
+    any writer.
+  * The OLD code inserts on every mapping create. With the unique indexes in
+    place while an old server is still running, a repeated create there hits
+    the index and fails with a 500. That is unlikely, but avoided by this order.
+  * The result is the same in either order; only that window differs.
 
 Idempotent -- a space with both indexes and no duplicates is skipped.
 
