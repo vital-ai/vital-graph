@@ -17,7 +17,7 @@ from vitalgraph.model.quad_model import Quad, QuadRequest, QuadResponse, QuadRes
 from vitalgraph.utils.quad_format_utils import quad_list_to_graphobjects, graphobjects_to_quad_list
 from vitalgraph.model.objects_model import ObjectCreateResponse, ObjectUpdateResponse, ObjectDeleteResponse
 from vitalgraph.model.result_status import OperationStatus
-from ..auth.role_dependencies import require_space_read, require_space_write
+from ..auth.role_dependencies import require_space_read, require_space_write, require_system_space_write
 
 
 
@@ -92,6 +92,9 @@ class GraphObjectsEndpoint:
             current_user: Dict = Depends(self.auth_dependency),
         ):
             """Create objects from JSON Quads."""
+            # System spaces (sp_kg_types) are admin-only for writes, as /kgtypes and
+            # /kgprototypes enforce; not left to grants alone.
+            require_system_space_write(current_user, space_id)
             require_space_write(current_user, space_id)
             quads = body.quads
             return await self._create_objects(space_id, graph_id, quads, current_user)
@@ -104,6 +107,9 @@ class GraphObjectsEndpoint:
             current_user: Dict = Depends(self.auth_dependency),
         ):
             """Update objects from JSON Quads."""
+            # System spaces (sp_kg_types) are admin-only for writes, as /kgtypes and
+            # /kgprototypes enforce; not left to grants alone.
+            require_system_space_write(current_user, space_id)
             require_space_write(current_user, space_id)
             quads = body.quads
             return await self._update_objects(space_id, graph_id, quads, current_user)
@@ -116,6 +122,9 @@ class GraphObjectsEndpoint:
             uri_list: Optional[str] = Query(None, description="Comma-separated list of object URIs to delete"),
             current_user: Dict = Depends(self.auth_dependency)
         ):
+            # System spaces (sp_kg_types) are admin-only for writes, as /kgtypes and
+            # /kgprototypes enforce; not left to grants alone.
+            require_system_space_write(current_user, space_id)
             require_space_write(current_user, space_id)
             return await self.delete_objects(space_id, graph_id, uri, uri_list, current_user)
     
