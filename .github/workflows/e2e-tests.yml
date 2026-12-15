@@ -9,7 +9,9 @@ on:
 jobs:
   e2e:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # 35: a full passing run took 17.5 min after a sidecar pom.xml change (its Maven
+    # layer uncached), leaving little room under the old 20.
+    timeout-minutes: 35
 
     steps:
       - uses: actions/checkout@v5
@@ -17,7 +19,9 @@ jobs:
       # ── Build & start the Docker test stack ─────────────────────────
       - name: Start test stack
         run: docker compose -f docker-compose.test.yml up -d --build
-        timeout-minutes: 10
+        # 20: an uncached sidecar build spends most of it in `mvn dependency:go-offline`
+        # (two release runs timed out at 10 on 2026-12-14/15).
+        timeout-minutes: 20
 
       - name: Wait for VitalGraph health
         run: |
