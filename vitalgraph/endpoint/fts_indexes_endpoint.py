@@ -78,6 +78,7 @@ class FtsIndexesEndpoint:
                     index_id=r["index_id"],
                     index_name=r["index_name"],
                     languages=r["languages"],
+                    rank_normalization=r.get("rank_normalization", 0),
                     created_time=r.get("created_time"),
                 )
                 for r in rows
@@ -103,6 +104,7 @@ class FtsIndexesEndpoint:
                     index_id=existing["index_id"],
                     index_name=existing["index_name"],
                     languages=existing["languages"],
+                    rank_normalization=existing.get("rank_normalization", 0),
                     created_time=existing.get("created_time"),
                     status=OperationStatus.ALREADY_EXISTS,
                     message=f"FTS index '{body.index_name}' already exists",
@@ -137,6 +139,7 @@ class FtsIndexesEndpoint:
                 index_id=info["index_id"],
                 index_name=info["index_name"],
                 languages=info["languages"],
+                rank_normalization=info.get("rank_normalization", 0),
                 created_time=info.get("created_time"),
                 status=OperationStatus.CREATED,
                 message=f"FTS index '{body.index_name}' created",
@@ -222,6 +225,7 @@ class FtsIndexesEndpoint:
                     index_id=info["index_id"] if info else 0,
                     index_name=index_name,
                     languages=body.languages,
+                    rank_normalization=(info or {}).get("rank_normalization", 0),
                     status=OperationStatus.STORE_FAILED,
                     message=str(e),
                 )
@@ -238,6 +242,7 @@ class FtsIndexesEndpoint:
                 index_id=info["index_id"],
                 index_name=info["index_name"],
                 languages=info["languages"],
+                rank_normalization=info.get("rank_normalization", 0),
                 created_time=info.get("created_time"),
                 status=OperationStatus.UPDATED,
                 message=f"FTS index '{index_name}' languages updated",

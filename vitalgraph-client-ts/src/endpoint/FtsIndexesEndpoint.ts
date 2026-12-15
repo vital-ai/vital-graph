@@ -6,6 +6,8 @@ export interface FtsIndex {
   index_id: number;
   index_name: string;
   languages: string[];
+  /** ts_rank_cd normalization bitmask used at query time (0 = PostgreSQL's default). */
+  rank_normalization?: number;
   created_time: string | null;
   row_count?: number;
 }

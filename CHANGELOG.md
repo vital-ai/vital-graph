@@ -54,6 +54,21 @@ Run as the role that owns the tables (`vitalgraph_user` on production).
   pages honour `/space/:spaceId/kg-types/:id`.
 - Requires `vital-ai-haley-kg==0.1.27` (pinned).
 
+### Added — KG type reads in any graph
+
+- `GET /api/graphs/kgtypes` (list, `uri`, `uri_list`), `/kgtypes/search` and
+  `/kgtypes/documentation` take an optional `graph_id`, for example one
+  account's types graph in a shared space.
+  - Search scoped this way scores exactly as the types graph does, including
+    the hybrid name term.
+  - Without `graph_id`: list and get read the types graph, and search and
+    documentation cover the whole space, all unchanged.
+  - Python `graph_id=`, TS `graphId` / `options.graph_id`.
+- `GET /api/fts-indexes` reports each index's `rank_normalization`, so two
+  spaces' index settings can be compared.
+- TS client: `kgtypes.getByUris` sent `uris`, which the server ignored (it
+  returned a plain list page). It now sends `uri_list`.
+
 ### Added — prototype reads
 
 - `include_results=false` on `GET /kgprototypes`, `/kgprototypes/entity` and
@@ -84,6 +99,10 @@ Run as the role that owns the tables (`vitalgraph_user` on production).
   - The bulk populate and reindex paths include it too.
 
 ### Changed — behaviour a caller will see
+
+- **`/objects` writes (POST, PUT, DELETE) to `sp_kg_types` require the admin
+  role** (403 otherwise), as `/kgtypes` and `/kgprototypes` already did. Before,
+  this rested on space grants alone. Other spaces are unaffected.
 
 - **Hybrid type search ranks by the type's name as well.**
   - `/kgtypes/search` and `/kgprototypes/search` with `hybrid` add 0.15 × the

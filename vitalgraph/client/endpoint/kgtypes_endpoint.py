@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 class KGTypesEndpoint(BaseEndpoint):
     """Client endpoint for KGTypes operations."""
     
-    async def list_kgtypes(self, space_id: str, page_size: int = 10, offset: int = 0, search: Optional[str] = None, type_uri: Optional[str] = None) -> KGTypesListResponse:
+    async def list_kgtypes(self, space_id: str, page_size: int = 10, offset: int = 0, search: Optional[str] = None, type_uri: Optional[str] = None, graph_id: Optional[str] = None) -> KGTypesListResponse:
         """
         List KGTypes with pagination and optional search.
         
@@ -74,7 +74,8 @@ class KGTypesEndpoint(BaseEndpoint):
                 page_size=page_size,
                 offset=offset,
                 search=search,
-                type_uri=type_uri
+                type_uri=type_uri,
+                graph_id=graph_id,
             )
             
             response = await self._make_authenticated_request('GET', url, params=params)
@@ -113,7 +114,7 @@ class KGTypesEndpoint(BaseEndpoint):
                 status_code=http_status_of(e)
             )
     
-    async def get_kgtype(self, space_id: str, uri: str) -> KGTypeResponse:
+    async def get_kgtype(self, space_id: str, uri: str, graph_id: Optional[str] = None) -> KGTypeResponse:
         """
         Get a specific KGType by URI.
         
@@ -134,7 +135,8 @@ class KGTypesEndpoint(BaseEndpoint):
             url = f"{self._get_server_url()}/api/graphs/kgtypes"
             params = build_query_params(
                 space_id=space_id,
-                uri=uri
+                uri=uri,
+                graph_id=graph_id,
             )
             
             response = await self._make_authenticated_request('GET', url, params=params)
@@ -172,7 +174,7 @@ class KGTypesEndpoint(BaseEndpoint):
                 status_code=http_status_of(e)
             )
     
-    async def get_kgtypes_by_uris(self, space_id: str, uri_list: str) -> KGTypesListResponse:
+    async def get_kgtypes_by_uris(self, space_id: str, uri_list: str, graph_id: Optional[str] = None) -> KGTypesListResponse:
         """
         Get multiple KGTypes by URI list.
         
@@ -193,7 +195,8 @@ class KGTypesEndpoint(BaseEndpoint):
             url = f"{self._get_server_url()}/api/graphs/kgtypes"
             params = build_query_params(
                 space_id=space_id,
-                uri_list=uri_list
+                uri_list=uri_list,
+                graph_id=graph_id,
             )
             
             response = await self._make_authenticated_request('GET', url, params=params)
@@ -570,7 +573,7 @@ class KGTypesEndpoint(BaseEndpoint):
 
     # ── Documentation ──────────────────────────────────────────────
 
-    async def get_type_documentation(self, space_id: str, type_uri: str) -> KGTypeDocumentationResponse:
+    async def get_type_documentation(self, space_id: str, type_uri: str, graph_id: Optional[str] = None) -> KGTypeDocumentationResponse:
         """
         Get the documentation for a type.
 
@@ -586,7 +589,7 @@ class KGTypesEndpoint(BaseEndpoint):
 
         try:
             url = f"{self._get_server_url()}/api/graphs/kgtypes/documentation"
-            params = build_query_params(space_id=space_id, id=type_uri)
+            params = build_query_params(space_id=space_id, id=type_uri, graph_id=graph_id)
             response = await self._make_authenticated_request('GET', url, params=params)
             data = response.json()
             return build_success_response(
@@ -676,7 +679,7 @@ class KGTypesEndpoint(BaseEndpoint):
 
     # ── Search ─────────────────────────────────────────────────────
 
-    async def search_types(self, space_id: str, query: str, type: Optional[str] = None, search_mode: Optional[str] = None, alpha: Optional[float] = None, page_size: int = 25, offset: int = 0) -> KGTypeSearchResponse:
+    async def search_types(self, space_id: str, query: str, type: Optional[str] = None, search_mode: Optional[str] = None, alpha: Optional[float] = None, page_size: int = 25, offset: int = 0, graph_id: Optional[str] = None) -> KGTypeSearchResponse:
         """
         Search KG types by keyword or vector similarity.
 
@@ -686,6 +689,8 @@ class KGTypesEndpoint(BaseEndpoint):
             type: Optional type filter (e.g. 'frame', 'entity', or full URI)
             search_mode: 'keyword' (default), 'fts', 'vector', or 'hybrid'
             alpha: Hybrid search alpha (0.0=pure BM25, 1.0=pure vector). Only used when search_mode='hybrid'.
+            graph_id: Search only this graph (e.g. an account's types graph in a shared space), with the
+                same scoring as the space's types graph. Default: every graph of the space.
             page_size: Number of results per page (default 25)
             offset: Offset for pagination (default 0)
 
@@ -697,7 +702,7 @@ class KGTypesEndpoint(BaseEndpoint):
 
         try:
             url = f"{self._get_server_url()}/api/graphs/kgtypes/search"
-            params = build_query_params(space_id=space_id, q=query, type=type, search_mode=search_mode, alpha=alpha, page_size=page_size, offset=offset)
+            params = build_query_params(space_id=space_id, q=query, type=type, search_mode=search_mode, alpha=alpha, page_size=page_size, offset=offset, graph_id=graph_id)
             response = await self._make_authenticated_request('GET', url, params=params)
             data = response.json()
             return build_success_response(

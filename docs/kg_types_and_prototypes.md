@@ -12,8 +12,23 @@ beside that account's data graph, so the two can be joined in SPARQL.
 | `POST /api/graphs/kgtypes?space_id=S` (Python `client.kgtypes`, TS `client.kgtypes`) | the space's **types graph**, `urn:vitalgraph:S:kg_types` (`sp_kg_types` too) |
 | `POST /api/graphs/objects?space_id=S&graph_id=G` | any graph `G` |
 
-`/kgtypes` reads and writes only the types graph. Use `/objects` and SPARQL for
-types in other graphs.
+`/kgtypes` **writes** go only to the types graph; write types in other graphs
+with `/objects`.
+
+`/kgtypes` **reads** take an optional `graph_id` for any graph, such as one
+account's types graph in a shared space:
+- `GET /api/graphs/kgtypes` (list; by `uri` or `uri_list`);
+- `GET /api/graphs/kgtypes/search`;
+- `GET /api/graphs/kgtypes/documentation`.
+
+In Python, `get_kgtype`, `get_kgtypes_by_uris`, `list_kgtypes`, `search_types`
+and `get_type_documentation` take `graph_id=`. In TypeScript, `get`,
+`getByUris`, `list` and `getDocumentation` take `graphId`, and `search` takes
+`options.graph_id`.
+
+Without `graph_id`:
+- list and get read the types graph;
+- search and documentation cover every graph of the space, as before.
 
 ## 2. Type search in a space
 
@@ -94,8 +109,19 @@ await client.kgtypes.setupSearch('acct_space', { includeDocumentation: true });
 
 ### Searching one graph
 
-One setup covers every graph in the space. Scope a search to one graph (for
-example one account's types graph) with `GRAPH`:
+One setup covers every graph in the space. To search one graph, such as one
+account's types graph, use **`/kgtypes/search` with `graph_id`**
+(`search_types(space, q, search_mode="hybrid", graph_id=G)`). It scores exactly
+as a search of the types graph or `sp_kg_types` does, **including the hybrid
+name term**. Scores from two spaces are comparable when both spaces'
+`kgtype_default` indexes have the same settings: model, dimensions, FTS
+languages, `rank_normalization` (reported by `GET /api/fts-indexes`), and the
+documentation setting.
+
+Raw SPARQL can also scope to one graph with `GRAPH`. Note that `vg:hybridSearch`
+is generic: it scores entities, frames, documents and types alike, and does
+**not** include the type-name term. Its scores are therefore not comparable with
+`/kgtypes/search` or `/kgprototypes/search`.
 
 ```sparql
 PREFIX vg: <http://vital.ai/ontology/vitalgraph#>

@@ -119,6 +119,7 @@ class KGTypesEndpoint:
             type_uri: Optional[str] = Query(None, description="Filter by KGType subclass URI (e.g. haley-ai-kg#KGFrameType)"),
             uri: Optional[str] = Query(None, description="Get specific type by URI"),
             uri_list: Optional[str] = Query(None, description="Get multiple types by comma-separated URI list"),
+            graph_id: Optional[str] = Query(None, description="Graph to read (e.g. an account's types graph in a shared space). Default: the space's types graph"),
             current_user: Dict = Depends(self.auth_dependency),
         ):
             require_space_read(current_user, space_id)
@@ -132,7 +133,7 @@ class KGTypesEndpoint:
                     status=OperationStatus.INVALID_REQUEST, message=search_err,
                     results=[], total_count=0, page_size=page_size, offset=offset,
                 )
-            graph_id = self._types_graph(space_id)
+            graph_id = graph_id or self._types_graph(space_id)
             # Handle specific URI request
             if uri:
                 return await self._get_kgtype_by_uri(space_id, graph_id, uri, current_user)
@@ -212,10 +213,12 @@ class KGTypesEndpoint:
         async def get_type_documentation(
             space_id: str = Query("sp_kg_types", description="Space ID (defaults to centralized KG Types space)"),
             id: str = Query(..., alias="id", description="Type URI"),
+            graph_id: Optional[str] = Query(None, description="Only documentation linked in this graph (e.g. an account's types graph). Default: any graph of the space, as before"),
             current_user: Dict = Depends(self.auth_dependency),
         ):
             require_space_read(current_user, space_id)
-            return await self._get_type_documentation(space_id, self._types_graph(space_id), id, current_user)
+            return await self._get_type_documentation(space_id, graph_id or self._types_graph(space_id), id,
+                                                      current_user, scope_graph=graph_id)
 
         # PUT /api/graphs/kgtypes/documentation - Create/update type documentation
         @self.router.put(
@@ -268,10 +271,11 @@ class KGTypesEndpoint:
             alpha: Optional[float] = Query(None, description="Hybrid search alpha (0.0=pure BM25, 1.0=pure vector). Default 0.5"),
             page_size: int = Query(25, ge=1, le=1000, description="Number of results per page"),
             offset: int = Query(0, ge=0, description="Offset for pagination"),
+            graph_id: Optional[str] = Query(None, description="Search only this graph (e.g. an account's types graph in a shared space), with the same scoring. Default: every graph of the space, as before"),
             current_user: Dict = Depends(self.auth_dependency),
         ):
             require_space_read(current_user, space_id)
-            return await self._search_types(space_id, self._types_graph(space_id), q, type, search_mode or "keyword", current_user, alpha=alpha, page_size=page_size, offset=offset)
+            return await self._search_types(space_id, graph_id or self._types_graph(space_id), q, type, search_mode or "keyword", current_user, alpha=alpha, page_size=page_size, offset=offset, scope_graph=graph_id)
 
         # GET/POST /api/graphs/kgtypes/search-setup - KG type search in a space
         @self.router.get(
@@ -1074,13 +1078,14 @@ class KGTypesEndpoint:
 
     async def _get_type_documentation(
         self, space_id: str, graph_id: str, type_uri: str, current_user: Dict,
+        scope_graph: Optional[str] = None,
     ) -> KGTypeDocumentationResponse:
         """Get documentation for a type."""
         try:
             backend_adapter = await self._get_backend_adapter(space_id)
             result = await self.kgtypes_read_processor.get_type_documentation(
                 backend=backend_adapter, space_id=space_id, graph_id=graph_id,
-                type_uri=type_uri,
+                type_uri=type_uri, scope_graph=scope_graph,
             )
             return KGTypeDocumentationResponse(
                 status=OperationStatus.FOUND if result['has_documentation'] else OperationStatus.EMPTY,
@@ -1164,6 +1169,7 @@ class KGTypesEndpoint:
         self, space_id: str, graph_id: str, query: str,
         type_filter: Optional[str], search_mode: str, current_user: Dict,
         *, alpha: Optional[float] = None, page_size: int = 25, offset: int = 0,
+        scope_graph: Optional[str] = None,
     ) -> KGTypeSearchResponse:
         """Search types by keyword, FTS, vector, or hybrid.
 
@@ -1182,7 +1188,7 @@ class KGTypesEndpoint:
                 backend=backend_adapter, space_id=space_id, graph_id=graph_id,
                 query=query, type_filter=resolved_type, search_mode=search_mode,
                 limit=page_size, offset=offset,
-                alpha=alpha,
+                alpha=alpha, scope_graph=scope_graph,
             )
 
             return KGTypeSearchResponse(

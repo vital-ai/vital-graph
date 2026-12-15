@@ -383,6 +383,7 @@ SELECT ?p ?o WHERE {{
 
     async def get_type_documentation(
         self, backend, space_id: str, graph_id: str, type_uri: str,
+        scope_graph: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Get the documentation KGDocument linked to a type via Edge_hasKGEdge.
@@ -394,11 +395,11 @@ PREFIX vc: <http://vital.ai/ontology/vital-core#>
 PREFIX haley: <http://vital.ai/ontology/haley-ai-kg#>
 
 SELECT ?docURI ?content WHERE {{
-  ?edge vc:hasEdgeSource <{type_uri}> .
+{self._in_graph(f"""  ?edge vc:hasEdgeSource <{type_uri}> .
   ?edge vc:hasEdgeDestination ?docURI .
   ?edge vc:vitaltype haley:Edge_hasKGEdge .
   ?docURI vc:vitaltype haley:KGDocument .
-  OPTIONAL {{ ?docURI haley:hasKGDocumentContent ?content . }}
+  OPTIONAL {{ ?docURI haley:hasKGDocumentContent ?content . }}""", scope_graph)}
 }} LIMIT 1
 """
         results = await backend.execute_sparql_query(space_id, query)
@@ -587,9 +588,13 @@ SELECT ?p ?o WHERE {{
         limit: int = 100,
         offset: int = 0,
         alpha: Optional[float] = None,
+        scope_graph: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Search KG types by keyword, FTS, vector, or hybrid.
+
+        `scope_graph`: search only that graph (`GRAPH <g>`), e.g. one account's
+        types graph in a shared space. None: every graph of the space.
 
         Builds a SPARQL query using the appropriate ``vg:`` function
         (``vg:textSearch``, ``vg:vectorSimilarity``, ``vg:hybridSearch``)
@@ -611,12 +616,13 @@ SELECT ?p ?o WHERE {{
                 type_filter=type_filter, limit=limit,
                 offset=offset,
                 alpha=alpha,
+                scope_graph=scope_graph,
             )
 
         # Fallback: SPARQL CONTAINS keyword search
         return await self._search_types_keyword(
             backend, space_id, graph_id, query, type_filter=type_filter,
-            limit=limit, offset=offset,
+            limit=limit, offset=offset, scope_graph=scope_graph,
         )
 
     # ── vg: function search (FTS / vector / hybrid) ────────────────
@@ -625,6 +631,7 @@ SELECT ?p ?o WHERE {{
         self, backend, space_id: str, graph_id: str, query: str,
         *, search_mode: str, type_filter: Optional[str] = None,
         limit: int = 100, offset: int = 0, alpha: Optional[float] = None,
+        scope_graph: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Build a SPARQL query with vg: functions and execute it."""
         escaped_query = query.replace('\\', '\\\\').replace('"', '\\"')
@@ -663,6 +670,7 @@ SELECT ?p ?o WHERE {{
   OPTIONAL {{ ?s <http://vital.ai/ontology/haley-ai-kg#hasKGraphDescription> ?description . }}
   {bind_clause}
   FILTER(BOUND(?score))"""
+        where_clause = self._in_graph(where_clause, scope_graph)
 
         # For vg: function modes, COUNT(*) doesn't accurately reflect
         # what the function returns (e.g. vector similarity scores all
@@ -721,6 +729,7 @@ ORDER BY DESC(?score)
         self, backend, space_id: str, graph_id: str, query: str,
         *, type_filter: Optional[str] = None,
         limit: int = 100, offset: int = 0,
+        scope_graph: Optional[str] = None,
     ) -> Dict[str, Any]:
         """SPARQL CONTAINS keyword fallback (no vector index required)."""
         if type_filter:
@@ -741,6 +750,7 @@ ORDER BY DESC(?score)
     || CONTAINS(LCASE(COALESCE(?description, "")), LCASE("{escaped_query}"))
   )
   BIND(IF(CONTAINS(LCASE(?name), LCASE("{escaped_query}")), 2, 1) AS ?score)"""
+        where_clause = self._in_graph(where_clause, scope_graph)
 
         # Count query
         count_query = f"""\
@@ -786,6 +796,15 @@ OFFSET {offset}
             'search_mode': 'keyword',
             'query': query,
         }
+
+    @staticmethod
+    def _in_graph(where_clause: str, scope_graph: Optional[str]) -> str:
+        """`where_clause` inside `GRAPH <scope_graph> { … }`, or unchanged when no
+        graph is given (the search then covers every graph of the space, as it
+        always has)."""
+        if not scope_graph:
+            return where_clause
+        return f"  GRAPH <{scope_graph}> {{\n{where_clause}\n  }}"
 
     @staticmethod
     def _extract_bindings(results) -> list:

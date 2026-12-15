@@ -23,6 +23,9 @@ class FtsIndexOut(ResultStatus):
     index_id: int
     index_name: str
     languages: List[str] = ["english"]
+    rank_normalization: int = Field(
+        0, description="ts_rank_cd normalization bitmask used at query time (0 = PostgreSQL's "
+                       "default, ignores document length)")
     created_time: Optional[str] = None
     row_count: Optional[int] = None
 

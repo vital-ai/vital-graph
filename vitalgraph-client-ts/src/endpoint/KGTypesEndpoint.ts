@@ -23,17 +23,19 @@ export class KGTypesEndpoint extends BaseEndpoint {
     offset = 0,
     search?: string,
     typeUri?: string,
+    /** The graph to read (e.g. an account's types graph). Default: the space's types graph. */
+    graphId?: string,
   ): Promise<KGTypesListResponse> {
     validateRequired({ space_id: spaceId });
     return this.request('GET', '/api/graphs/kgtypes', {
-      params: { space_id: spaceId, page_size: pageSize, offset, search, type_uri: typeUri },
+      params: { space_id: spaceId, page_size: pageSize, offset, search, type_uri: typeUri, graph_id: graphId },
     });
   }
 
-  async get(spaceId: string, uri: string): Promise<KGTypeResponse> {
+  async get(spaceId: string, uri: string, graphId?: string): Promise<KGTypeResponse> {
     validateRequired({ space_id: spaceId, uri });
     return this.request('GET', '/api/graphs/kgtypes', {
-      params: { space_id: spaceId, uri },
+      params: { space_id: spaceId, uri, graph_id: graphId },
     });
   }
 
@@ -60,10 +62,11 @@ export class KGTypesEndpoint extends BaseEndpoint {
     });
   }
 
-  async getByUris(spaceId: string, uris: string[]): Promise<KGTypesListResponse> {
+  async getByUris(spaceId: string, uris: string[], graphId?: string): Promise<KGTypesListResponse> {
     validateRequired({ space_id: spaceId });
     return this.request('GET', '/api/graphs/kgtypes', {
-      params: { space_id: spaceId, uris: uris.join(',') },
+      // The server's parameter is `uri_list` (this sent `uris`, which it ignored).
+      params: { space_id: spaceId, uri_list: uris.join(','), graph_id: graphId },
     });
   }
 
@@ -104,10 +107,10 @@ export class KGTypesEndpoint extends BaseEndpoint {
 
   // ── Documentation ──────────────────────────────────────────────────
 
-  async getDocumentation(spaceId: string, typeUri: string): Promise<KGTypeDocumentationResponse> {
+  async getDocumentation(spaceId: string, typeUri: string, graphId?: string): Promise<KGTypeDocumentationResponse> {
     validateRequired({ space_id: spaceId, id: typeUri });
     return this.request('GET', '/api/graphs/kgtypes/documentation', {
-      params: { space_id: spaceId, id: typeUri },
+      params: { space_id: spaceId, id: typeUri, graph_id: graphId },
     });
   }
 
@@ -132,14 +135,16 @@ export class KGTypesEndpoint extends BaseEndpoint {
 
   async search(
     spaceId: string, query: string,
-    options?: { type?: string; search_mode?: 'keyword' | 'fts' | 'vector' | 'hybrid'; alpha?: number; page_size?: number; offset?: number },
+    options?: { type?: string; search_mode?: 'keyword' | 'fts' | 'vector' | 'hybrid'; alpha?: number; page_size?: number; offset?: number;
+               /** Search only this graph (e.g. an account's types graph), same scoring. Default: every graph of the space. */
+               graph_id?: string },
   ): Promise<KGTypeSearchResponse> {
     validateRequired({ space_id: spaceId, q: query });
     return this.request('GET', '/api/graphs/kgtypes/search', {
       params: {
         space_id: spaceId, q: query,
         type: options?.type, search_mode: options?.search_mode, alpha: options?.alpha,
-        page_size: options?.page_size, offset: options?.offset,
+        page_size: options?.page_size, offset: options?.offset, graph_id: options?.graph_id,
       },
     });
   }
