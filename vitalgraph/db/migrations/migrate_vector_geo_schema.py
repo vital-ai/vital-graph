@@ -4,8 +4,6 @@ Vector & Geo schema migration script.
 Adds per-space vector/geo tables to existing spaces that were created before
 the vector/geo feature was introduced:
 - {space_id}_vector_index  — per-space vector index registry
-- {space_id}_vector_mapping — KG concept → vector index mapping
-- {space_id}_vector_mapping_property — child property list per mapping
 - {space_id}_geo_config — per-space geo configuration
 - {space_id}_geo — PostGIS geography side-table for spatial queries
 
@@ -83,44 +81,9 @@ async def _migrate_space(conn: asyncpg.Connection, space_id: str, dry_run: bool 
             ''')
             created.append(tbl)
 
-    # --- 2. Vector mapping ---
-    tbl = f"{space_prefix(space_id)}_vector_mapping"
-    if not await _table_exists(conn, tbl):
-        missing.append(tbl)
-        if not dry_run:
-            await conn.execute(f'''
-                CREATE TABLE {tbl} (
-                    mapping_id          SERIAL PRIMARY KEY,
-                    mapping_type        VARCHAR(50) NOT NULL,
-                    type_uri            VARCHAR(500),
-                    source_type         VARCHAR(50) NOT NULL DEFAULT 'property',
-                    index_name          VARCHAR(255) NOT NULL,
-                    separator           VARCHAR(20) DEFAULT ' ',
-                    include_pred_name   BOOLEAN DEFAULT FALSE,
-                    include_type_desc   BOOLEAN DEFAULT TRUE,
-                    created_time        TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    FOREIGN KEY (index_name) REFERENCES {space_prefix(space_id)}_vector_index(index_name)
-                )
-            ''')
-            created.append(tbl)
-
-    # --- 3. Vector mapping property ---
-    tbl = f"{space_prefix(space_id)}_vector_mapping_property"
-    if not await _table_exists(conn, tbl):
-        missing.append(tbl)
-        if not dry_run:
-            await conn.execute(f'''
-                CREATE TABLE {tbl} (
-                    property_id     SERIAL PRIMARY KEY,
-                    mapping_id      INTEGER NOT NULL,
-                    property_uri    VARCHAR(500) NOT NULL,
-                    property_role   VARCHAR(20) NOT NULL DEFAULT 'include',
-                    ordinal         INTEGER DEFAULT 0,
-                    UNIQUE (mapping_id, property_uri),
-                    FOREIGN KEY (mapping_id) REFERENCES {space_prefix(space_id)}_vector_mapping(mapping_id) ON DELETE CASCADE
-                )
-            ''')
-            created.append(tbl)
+    # vector_mapping / vector_mapping_property are no longer created here:
+    # both were superseded by search_mapping / search_mapping_property and are
+    # dropped as retired tables (SparqlSQLSchema._RETIRED_TABLE_SUFFIXES).
 
     # --- 4. Geo config ---
     tbl = f"{space_prefix(space_id)}_geo_config"

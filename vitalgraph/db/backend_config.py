@@ -2,8 +2,7 @@
 Backend configuration and factory for VitalGraph space backends.
 
 This module provides configuration classes and factory methods for creating
-different backend implementations (sparql_sql, Oxigraph) based on configuration
-settings.
+backend implementations based on configuration settings.
 """
 
 from enum import Enum
@@ -32,7 +31,6 @@ class BackendType(Enum):
     with nothing behind it.
     """
     SPARQL_SQL = "sparql_sql"
-    OXIGRAPH = "oxigraph"
 
 
 @dataclass
@@ -75,13 +73,6 @@ class BackendFactory:
                 )
             except ImportError as e:
                 raise ImportError(f"SPARQL SQL backend dependencies not available: {e}")
-                
-        elif config.backend_type == BackendType.OXIGRAPH:
-            try:
-                from .oxigraph.oxigraph_space_impl import OxigraphSpaceImpl
-                return OxigraphSpaceImpl(**config.connection_params)
-            except ImportError as e:
-                raise ImportError(f"Oxigraph backend dependencies not available: {e}")
                 
         else:
             raise ValueError(f"Unsupported backend type: {config.backend_type}")

@@ -10,7 +10,7 @@ messages. That map is gone too: keeping it meant the code still knew about
 something that had been removed, which is the state this issue existed to end. A
 stale `.env` now gets
 
-    Unsupported backend type: 'fuseki_postgresql'. Supported: sparql_sql, oxigraph.
+    Unsupported backend type: 'fuseki_postgresql'. Supported: sparql_sql.
 
 which names the bad value and the valid set — everything a reader needs, without
 the package carrying a memory of what used to be valid.

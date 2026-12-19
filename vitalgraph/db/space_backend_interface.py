@@ -1,8 +1,8 @@
 """
 Abstract interface for space backend implementations.
 
-This module defines the SpaceBackendInterface that all backend implementations
-(sparql_sql, Oxigraph, Mock) must implement. This ensures consistent
+This module defines the SpaceBackendInterface that a backend implementation
+(today, sparql_sql) must implement. This ensures consistent
 API across different storage backends while allowing backend-specific optimizations.
 """
 
@@ -440,8 +440,6 @@ class SignalManagerInterface(ABC):
     This interface abstracts the existing SignalManager in /vitalgraph/signal/
     to support different backend notification mechanisms:
     - PostgreSQL: NOTIFY/LISTEN (existing implementation)
-    - Oxigraph: In-memory events (non-operational initially)
-    - Mock: In-memory event simulation
     
     Different backends may have different mechanisms for notifying
     about space events and data changes.
