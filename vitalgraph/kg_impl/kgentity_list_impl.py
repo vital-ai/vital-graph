@@ -110,7 +110,8 @@ class KGEntityListProcessor:
                            modified_after: Optional[str] = None,
                            modified_before: Optional[str] = None,
                            action_type: Optional[str] = None,
-                           provenance_type: Optional[str] = None) -> ListEntitiesResult:
+                           provenance_type: Optional[str] = None,
+                           form_type: Optional[str] = None) -> ListEntitiesResult:
         """
         List KGEntities with filtering and pagination.
 
@@ -152,6 +153,7 @@ class KGEntityListProcessor:
                 "created_after": created_after, "created_before": created_before,
                 "modified_after": modified_after, "modified_before": modified_before,
                 "action_type": action_type, "provenance_type": provenance_type,
+                "form_type": form_type,
             }
 
             # Build property filter clauses for SPARQL injection
@@ -161,6 +163,7 @@ class KGEntityListProcessor:
                 modified_after=modified_after, modified_before=modified_before,
                 action_type=action_type,
                 provenance_type=provenance_type,
+                form_type=form_type,
             )
 
             if not include_entity_graph:
@@ -980,6 +983,7 @@ class KGEntityListProcessor:
         modified_before: Optional[str] = None,
         action_type: Optional[str] = None,
         provenance_type: Optional[str] = None,
+        form_type: Optional[str] = None,
     ) -> str:
         """Build SPARQL clauses for direct entity property filters.
         
@@ -1029,6 +1033,13 @@ class KGEntityListProcessor:
         if provenance_type:
             _PROVENANCE_URI = "http://vital.ai/ontology/haley-ai-kg#hasKGProvenanceType"
             parts.append(f"    ?entity <{_PROVENANCE_URI}> <{provenance_type}> .")
+
+        if form_type:
+            # Exact match, no unset default: an entity with no form type was
+            # written before the server stamped one, and the backfill
+            # (scripts/backfill_kg_form_types.py) is what gives it one.
+            from ..model.kg_form_types import FORM_TYPE_PROPERTY_URI
+            parts.append(f"    ?entity <{FORM_TYPE_PROPERTY_URI}> <{form_type}> .")
         
         return "\n".join(parts)
     

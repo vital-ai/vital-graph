@@ -52,6 +52,7 @@ _DATATYPES = {
     "http://vital.ai/ontology/vital-aimp#hasObjectStatusType": "uri",
     "http://vital.ai/ontology/haley-ai-kg#hasKGActionTypeList": "uri_list",
     "http://vital.ai/ontology/haley-ai-kg#hasKGProvenanceType": "uri",
+    "http://vital.ai/ontology/haley-ai-kg#hasKGFormType": "uri",
 }
 
 # Which column an ORDER BY reads. `uri` and `uri_list` sort as text because a
@@ -176,11 +177,13 @@ def _filter_terms(filters: Optional[Dict[str, Any]]) -> Optional[List[tuple]]:
     MODIFIED = "http://vital.ai/ontology/vital#hasObjectModificationDateTime"
     ACTION = "http://vital.ai/ontology/haley-ai-kg#hasKGActionTypeList"
     PROV = "http://vital.ai/ontology/haley-ai-kg#hasKGProvenanceType"
+    FORM = "http://vital.ai/ontology/haley-ai-kg#hasKGFormType"
 
     known = {"status": (STATUS, "eq"), "exclude_status": (STATUS, "ne"),
              "created_after": (CREATED, "gte"), "created_before": (CREATED, "lte"),
              "modified_after": (MODIFIED, "gte"), "modified_before": (MODIFIED, "lte"),
-             "action_type": (ACTION, "has"), "provenance_type": (PROV, "eq")}
+             "action_type": (ACTION, "has"), "provenance_type": (PROV, "eq"),
+             "form_type": (FORM, "eq")}
 
     out: List[tuple] = []
     for key, value in (filters or {}).items():

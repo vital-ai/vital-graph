@@ -4,7 +4,7 @@ import { buildEntityListQuery, activeFilterCount, type EntityListUiState } from 
 const base: EntityListUiState = {
   itemsPerPage: 25, currentPage: 1, committedSearch: '', entityTypeFilter: '',
   sortBy: '', sortOrder: 'asc', statusFilter: '', actionTypeFilter: '',
-  provenanceFilter: '', createdAfter: '', createdBefore: '',
+  provenanceFilter: '', formTypeFilter: '', createdAfter: '', createdBefore: '',
   modifiedAfter: '', modifiedBefore: '',
 };
 const NAME = 'http://vital.ai/ontology/vital-core#hasName';
@@ -26,7 +26,7 @@ describe('blank inputs are omitted, not sent empty', () => {
   it('omits every unset filter', () => {
     const q = buildEntityListQuery(base);
     for (const k of ['search', 'entity_type_uri', 'status', 'action_type',
-      'provenance_type', 'created_after', 'created_before',
+      'provenance_type', 'form_type', 'created_after', 'created_before',
       'modified_after', 'modified_before'] as const) {
       expect(q[k], `${k} should be omitted when blank`).toBeUndefined();
     }
@@ -35,9 +35,10 @@ describe('blank inputs are omitted, not sent empty', () => {
   it('passes the filters through when set', () => {
     const q = buildEntityListQuery({
       ...base, statusFilter: 'urn:Active', actionTypeFilter: 'urn:Call',
-      provenanceFilter: 'urn:Import', createdAfter: '2026-01-01',
-      modifiedBefore: '2026-06-30',
+      provenanceFilter: 'urn:Import', formTypeFilter: 'DYNAMIC',
+      createdAfter: '2026-01-01', modifiedBefore: '2026-06-30',
     });
+    expect(q.form_type).toBe('DYNAMIC');
     expect(q.status).toBe('urn:Active');
     expect(q.action_type).toBe('urn:Call');
     expect(q.provenance_type).toBe('urn:Import');

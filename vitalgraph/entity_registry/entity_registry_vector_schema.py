@@ -100,6 +100,37 @@ def embedding_index_ddl(table: str, prefix: str) -> List[str]:
     ]
 
 
+def _weighted_tsv_expr() -> str:
+    """The entity FTS trigger's tsvector: weighted when the row carries
+    `search_text_weighted`, else `to_tsvector('english', search_text)` as before."""
+    from vitalgraph.db.sparql_sql.fts_weights import tsv_expr
+    return tsv_expr(["english"], "NEW.", weighted=True)
+
+
+def fts_entity_trigger_sql() -> List[str]:
+    """The entity FTS table's tsv trigger function and trigger. Idempotent;
+    also run by `migrate_fts_field_weights` on registries created before
+    field weighting."""
+    out: List[str] = []
+    out.append(f'''
+        CREATE OR REPLACE FUNCTION entity_registry_fts_entity_tsv_trigger() RETURNS trigger AS $$
+        BEGIN
+            NEW.tsv := {_weighted_tsv_expr()};
+            RETURN NEW;
+        END
+        $$ LANGUAGE plpgsql
+    ''')
+    out.append(f'''
+        DROP TRIGGER IF EXISTS trg_erfe_tsv ON {FTS_ENTITY_TABLE}
+    ''')
+    out.append(f'''
+        CREATE TRIGGER trg_erfe_tsv
+            BEFORE INSERT OR UPDATE OF search_text, search_text_weighted ON {FTS_ENTITY_TABLE}
+            FOR EACH ROW EXECUTE FUNCTION entity_registry_fts_entity_tsv_trigger()
+    ''')
+    return out
+
+
 def create_tables_sql() -> List[str]:
     """Return all DDL statements for entity registry vector/FTS/geo tables."""
     stmts = []
@@ -196,9 +227,16 @@ def create_tables_sql() -> List[str]:
             subject_uuid    UUID NOT NULL PRIMARY KEY,
             entity_id       VARCHAR(50) NOT NULL,
             search_text     TEXT,
+            -- [A, B, C, D] texts: name A, aliases B, the rest D (`fts_weights`).
+            search_text_weighted TEXT[],
             tsv             tsvector,
             updated_time    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
+    ''')
+    # Registries created before field weighting; a no-op on a new one.
+    stmts.append(f'''
+        ALTER TABLE {FTS_ENTITY_TABLE}
+            ADD COLUMN IF NOT EXISTS search_text_weighted TEXT[]
     ''')
     stmts.append(f'''
         CREATE INDEX IF NOT EXISTS idx_erfe_gin
@@ -209,22 +247,7 @@ def create_tables_sql() -> List[str]:
             ON {FTS_ENTITY_TABLE} (entity_id)
     ''')
     # Trigger for auto-computing tsvector
-    stmts.append(f'''
-        CREATE OR REPLACE FUNCTION entity_registry_fts_entity_tsv_trigger() RETURNS trigger AS $$
-        BEGIN
-            NEW.tsv := to_tsvector('english'::regconfig, COALESCE(NEW.search_text, ''));
-            RETURN NEW;
-        END
-        $$ LANGUAGE plpgsql
-    ''')
-    stmts.append(f'''
-        DROP TRIGGER IF EXISTS trg_erfe_tsv ON {FTS_ENTITY_TABLE}
-    ''')
-    stmts.append(f'''
-        CREATE TRIGGER trg_erfe_tsv
-            BEFORE INSERT OR UPDATE OF search_text ON {FTS_ENTITY_TABLE}
-            FOR EACH ROW EXECUTE FUNCTION entity_registry_fts_entity_tsv_trigger()
-    ''')
+    stmts += fts_entity_trigger_sql()
 
     # ------------------------------------------------------------------
     # FTS location table

@@ -869,7 +869,7 @@ class KGTypeSearchSetupResponse(VitalGraphResponse):
     vector_index: bool = Field(False, description="kgtype_default vector index present")
     fts_index: bool = Field(False, description="kgtype_default FTS index present")
     mappings: int = Field(0, description="kgtype search mappings present")
-    mappings_expected: int = Field(4, description="kgtype search mappings a ready space has")
+    mappings_expected: int = Field(2, description="kgtype search mappings a ready space has")
     ready: bool = Field(False, description="All parts present")
     documentation: bool = Field(False, description="Types' linked documentation is in their search text")
     queued_subjects: int = Field(0, description="Existing KG type objects queued for indexing (POST)")

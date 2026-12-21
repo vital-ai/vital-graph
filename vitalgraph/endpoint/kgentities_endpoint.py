@@ -29,6 +29,7 @@ from ..model.kgentities_model import (
 )
 from ..model.kgframes_model import FrameGraphsResponse, FrameUpdateResponse, FrameDeleteResponse
 from ..model.result_status import OperationStatus
+from ..model.kg_form_types import form_type_error, resolve_form_type
 # Import VitalSigns integration patterns from mock
 from ..sparql.grouping_uri_queries import GroupingURIQueryBuilder, GroupingURIGraphRetriever
 from ..sparql.graph_validation import EntityGraphValidator
@@ -166,6 +167,7 @@ class KGEntitiesEndpoint:
             modified_before: Optional[str] = Query(None, description="Entities modified before this ISO 8601 datetime"),
             action_type: Optional[str] = Query(None, description="Filter by action type URI (entity has this value in hasKGActionTypeList)"),
             provenance_type: Optional[str] = Query(None, description="Filter by provenance type URI (exact match on hasKGProvenanceType)"),
+            form_type: Optional[str] = Query(None, description="Filter by hasKGFormType: 'DYNAMIC', 'STRUCTURED' (the ontology's KGFormType values), or a full URI. The server does not set a form type on entities; only entities written with one match."),
             current_user: Dict = Depends(self.auth_dependency),
         ):
             """
@@ -186,7 +188,7 @@ class KGEntitiesEndpoint:
             # pays it too (issues/070). Guarded on the KGQuery path since
             # 2026-08-11 and nowhere else, so a UI search box still paid it.
             from ..model.kgentities_model import validate_search_text
-            search_err = validate_search_text(search)
+            search_err = validate_search_text(search) or form_type_error(form_type)
             if search_err:
                 return QuadResponse(
                     status=OperationStatus.INVALID_REQUEST, message=search_err,
@@ -244,6 +246,7 @@ class KGEntitiesEndpoint:
                 modified_after=modified_after, modified_before=modified_before,
                 action_type=action_type,
                 provenance_type=provenance_type,
+                form_type=resolve_form_type(form_type),
             )
         
         @self.router.post("/kgentities", response_model=None, tags=["KG Entities"])
@@ -325,6 +328,7 @@ class KGEntitiesEndpoint:
             modified_after: Optional[str] = Query(None, description="Entities modified after this ISO 8601 datetime"),
             modified_before: Optional[str] = Query(None, description="Entities modified before this ISO 8601 datetime"),
             provenance_type: Optional[str] = Query(None, description="Filter by provenance type URI (exact match on hasKGProvenanceType)"),
+            form_type: Optional[str] = Query(None, description="Filter by hasKGFormType: 'DYNAMIC', 'STRUCTURED' (the ontology's KGFormType values), or a full URI. The server does not set a form type on entities; only entities written with one match."),
             current_user: Dict = Depends(self.auth_dependency),
         ):
             """Return only the count of entities matching the given filters."""
@@ -333,7 +337,7 @@ class KGEntitiesEndpoint:
             # scans the whole term table — twice, since the estimate pays it too
             # (issues/070). Guarded on the KGQuery path only until 2026-08-19.
             from ..model.kgentities_model import validate_search_text
-            search_err = validate_search_text(search)
+            search_err = validate_search_text(search) or form_type_error(form_type)
             if search_err:
                 return EntityCountResponse(
                     status=OperationStatus.INVALID_REQUEST, message=search_err,
@@ -345,6 +349,7 @@ class KGEntitiesEndpoint:
                 created_after=created_after, created_before=created_before,
                 modified_after=modified_after, modified_before=modified_before,
                 provenance_type=provenance_type,
+                form_type=resolve_form_type(form_type),
             )
         
         class _CountRequest(BaseModel):
@@ -518,7 +523,7 @@ class KGEntitiesEndpoint:
             return await self._query_kgentities(space_id, graph_id, query_request, current_user)
         
     
-    async def _list_entities(self, space_id: str, graph_id: Optional[str], page_size: int, offset: int, entity_type_uri: Optional[str], search: Optional[str], include_entity_graph: bool, current_user: Dict, sort_by: Optional[str] = None, sort_order: str = "asc", status: Optional[str] = None, exclude_status: Optional[str] = None, created_after: Optional[str] = None, created_before: Optional[str] = None, modified_after: Optional[str] = None, modified_before: Optional[str] = None, action_type: Optional[str] = None, provenance_type: Optional[str] = None):
+    async def _list_entities(self, space_id: str, graph_id: Optional[str], page_size: int, offset: int, entity_type_uri: Optional[str], search: Optional[str], include_entity_graph: bool, current_user: Dict, sort_by: Optional[str] = None, sort_order: str = "asc", status: Optional[str] = None, exclude_status: Optional[str] = None, created_after: Optional[str] = None, created_before: Optional[str] = None, modified_after: Optional[str] = None, modified_before: Optional[str] = None, action_type: Optional[str] = None, provenance_type: Optional[str] = None, form_type: Optional[str] = None):
         """List entities using KGEntityListProcessor."""
         try:
             import time as _time
@@ -560,6 +565,7 @@ class KGEntitiesEndpoint:
                 modified_before=modified_before,
                 action_type=action_type,
                 provenance_type=provenance_type,
+                form_type=form_type,
             )
             t_query = _time.monotonic()
             
@@ -642,7 +648,8 @@ class KGEntitiesEndpoint:
                               status: Optional[str] = None, exclude_status: Optional[str] = None,
                               created_after: Optional[str] = None, created_before: Optional[str] = None,
                               modified_after: Optional[str] = None, modified_before: Optional[str] = None,
-                              provenance_type: Optional[str] = None):
+                              provenance_type: Optional[str] = None,
+                              form_type: Optional[str] = None):
         """Execute count-only query and return {'count': N}."""
         try:
             _effective_graph = graph_id or "default"
@@ -653,6 +660,7 @@ class KGEntitiesEndpoint:
                 created_after=created_after, created_before=created_before,
                 modified_after=modified_after, modified_before=modified_before,
                 provenance_type=provenance_type,
+                form_type=form_type,
             )
             count_sparql = list_processor._build_count_query(
                 _effective_graph, entity_type_uri, search,
@@ -685,6 +693,7 @@ class KGEntitiesEndpoint:
                 "created_after": created_after, "created_before": created_before,
                 "modified_after": modified_after, "modified_before": modified_before,
                 "provenance_type": provenance_type,
+                "form_type": form_type,
             }
             count = await list_processor._resolve_total_count(
                 space_id, _effective_graph, backend_adapter, count_sparql,

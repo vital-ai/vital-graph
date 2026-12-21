@@ -391,14 +391,26 @@ class KGTypesEndpoint:
                 self.logger.error("KG type search setup failed for %s: %s", space_id, e)
                 return KGTypeSearchSetupResponse(status=OperationStatus.STORE_FAILED, space_id=space_id,
                                                  message=f"KG type search setup failed: {e}")
-        if not r["created"] and not r["documentation_changed"]:
+        if not (r["created"] or r["documentation_changed"] or r.get("weights_changed")
+                or r.get("type_mappings_removed")):
             return KGTypeSearchSetupResponse(status=OperationStatus.ALREADY_EXISTS, space_id=space_id,
                                              **r["after"], message="KG type search already set up")
         if not r["created"]:
-            state = "included" if r["after"]["documentation"] else "excluded"
+            changes = []
+            if r["documentation_changed"]:
+                changes.append("type documentation now "
+                               + ("included" if r["after"]["documentation"] else "excluded"))
+            if r.get("weights_changed"):
+                changes.append("default full-text field weights set")
+            if r.get("type_mappings_removed"):
+                changes.append(f"{r['type_mappings_removed']} redundant KGEntityType/KGFrameType "
+                               "mappings removed")
+            if r["queued"]:
+                changes.append(f"{r['queued']} type objects queued for re-indexing")
+            msg = "; ".join(changes)
             return KGTypeSearchSetupResponse(
                 status=OperationStatus.UPDATED, space_id=space_id, **r["after"], queued_subjects=r["queued"],
-                message=f"Type documentation now {state}; {r['queued']} type objects queued for re-indexing")
+                message=msg[:1].upper() + msg[1:])
         return KGTypeSearchSetupResponse(
             status=OperationStatus.CREATED, space_id=space_id, **r["after"], queued_subjects=r["queued"],
             message=f"KG type search set up; {r['queued']} existing type objects queued for indexing")

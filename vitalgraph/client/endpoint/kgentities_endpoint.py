@@ -120,6 +120,7 @@ class KGEntitiesEndpoint(BaseEndpoint):
         created_after: Optional[str] = ..., created_before: Optional[str] = ...,
         modified_after: Optional[str] = ..., modified_before: Optional[str] = ...,
         action_type: Optional[str] = ..., provenance_type: Optional[str] = ...,
+        form_type: Optional[str] = ...,
     ) -> PaginatedGraphObjectResponse: ...
 
     @overload
@@ -132,6 +133,7 @@ class KGEntitiesEndpoint(BaseEndpoint):
         created_after: Optional[str] = ..., created_before: Optional[str] = ...,
         modified_after: Optional[str] = ..., modified_before: Optional[str] = ...,
         action_type: Optional[str] = ..., provenance_type: Optional[str] = ...,
+        form_type: Optional[str] = ...,
     ) -> MultiEntityGraphResponse: ...
 
     async def list_kgentities(
@@ -153,6 +155,7 @@ class KGEntitiesEndpoint(BaseEndpoint):
         modified_before: Optional[str] = None,
         action_type: Optional[str] = None,
         provenance_type: Optional[str] = None,
+        form_type: Optional[str] = None,
     ) -> Union[PaginatedGraphObjectResponse, MultiEntityGraphResponse]:
         """
         List KGEntities with pagination and optional filtering.
@@ -175,6 +178,9 @@ class KGEntitiesEndpoint(BaseEndpoint):
             modified_before: Entities modified before this ISO 8601 datetime
             action_type: Filter by action type URI (entity has this value in hasKGActionTypeList)
             provenance_type: Filter by provenance type URI (exact match on hasKGProvenanceType)
+            form_type: Filter by hasKGFormType: 'DYNAMIC', 'STRUCTURED' (the
+                ontology's KGFormType values) or a full URI. The server sets
+                no form type on entities.
             
         Returns:
             PaginatedGraphObjectResponse if include_entity_graph=False
@@ -206,6 +212,7 @@ class KGEntitiesEndpoint(BaseEndpoint):
                 modified_before=modified_before,
                 action_type=action_type,
                 provenance_type=provenance_type,
+                form_type=form_type,
             )
             
             response = await self._make_request('GET', url, params=params)

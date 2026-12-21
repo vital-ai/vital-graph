@@ -8,6 +8,8 @@ export interface SearchMappingProperty {
   property_uri: string;
   property_role: string;
   ordinal: number;
+  /** FTS weight 'A' (highest) to 'D'; null ranks as D. */
+  weight?: string | null;
 }
 
 export interface SearchMapping {
@@ -95,12 +97,27 @@ export class SearchMappingsEndpoint extends BaseEndpoint {
     property_uri: string;
     property_role?: string;
     ordinal?: number;
+    /** FTS weight 'A' (highest) to 'D' (the default). */
+    weight?: string | null;
   }): Promise<SearchMappingPropertyResponse> {
     validateRequired({ space_id: spaceId, property_uri: data.property_uri });
     return this.request('POST', `/api/search-mappings/${mappingId}/properties`, {
       params: { space_id: spaceId },
       json: data,
     });
+  }
+
+  /** Set a property's FTS weight ('A'-'D'), or clear it with null. Stored rows
+   *  re-rank only after the FTS index is re-populated. */
+  async setPropertyWeight(
+    spaceId: string, mappingId: number, propertyId: number, weight: string | null,
+  ): Promise<SearchMappingPropertyResponse> {
+    validateRequired({ space_id: spaceId });
+    return this.request(
+      'PUT',
+      `/api/search-mappings/${mappingId}/properties/${propertyId}`,
+      { params: { space_id: spaceId }, json: { weight } },
+    );
   }
 
   async removeProperty(

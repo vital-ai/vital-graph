@@ -43,6 +43,8 @@ class MappingRule:
     include_pred_name: bool = False
     include_uris: List[str] = field(default_factory=list)   # ordered by ordinal
     exclude_uris: Set[str] = field(default_factory=set)
+    # FTS weight per included property URI, A-D (`fts_weights`). Unlisted = D.
+    weights: Dict[str, str] = field(default_factory=dict)
 
 
 def build_search_text(
@@ -85,6 +87,36 @@ def build_search_text(
         return _build_all_properties(literal_properties, separator, rule.include_pred_name)
 
 
+def build_weighted_search_texts(
+    literal_properties: List[Tuple[str, str]],
+    rule: Optional[MappingRule] = None,
+    type_description: Optional[str] = None,
+) -> Tuple[str, Optional[List[str]]]:
+    """`(search_text, weighted)`: the text as `build_search_text` builds it,
+    and the per-weight texts [A, B, C, D] for the FTS row, or None.
+
+    None unless the rule weights some property above D (`fts_weights`), which
+    leaves every unweighted index's stored rows exactly as they were. Weights
+    apply to the property modes only (`properties`, `slots`,
+    `concat_properties`, `properties_type`); the other modes have no
+    per-property parts. A type description and any unweighted property go to
+    D. The weighted texts hold the same parts as `search_text`, so weighting
+    re-ranks matches and never changes which subjects match.
+    """
+    text = build_search_text(literal_properties, rule, type_description)
+    from vitalgraph.db.sparql_sql.fts_weights import is_weighted, split_weighted
+    if (rule is None or not is_weighted(rule.weights)
+            or rule.source_type not in ("properties", "slots", "concat_properties",
+                                        "properties_type")
+            or not text.strip()):
+        return text, None
+    desc = type_description if rule.source_type == "properties_type" else None
+    parts = _mapping_parts(literal_properties, rule, desc)
+    return text, split_weighted(
+        [(rule.weights.get(uri, "D"), part) for uri, part in parts],
+        rule.separator or ". ")
+
+
 def _build_default(
     literal_properties: List[Tuple[str, str]],
     separator: str,
@@ -114,6 +146,17 @@ def _build_from_mapping(
     type_description: Optional[str],
 ) -> str:
     """Properties/slots mode: concatenate values from child table URIs."""
+    return separator.join(
+        part for _, part in _mapping_parts(literal_properties, rule, type_description))
+
+
+def _mapping_parts(
+    literal_properties: List[Tuple[str, str]],
+    rule: MappingRule,
+    type_description: Optional[str],
+) -> List[Tuple[Optional[str], str]]:
+    """The parts `_build_from_mapping` joins, each with the property URI it came
+    from (None for the type description), in emission order."""
     include_set: Optional[Set[str]] = None
     if rule.include_uris:
         include_set = set(rule.include_uris)
@@ -130,27 +173,27 @@ def _build_from_mapping(
             prop_values.setdefault(pred_uri, []).append(text)
 
     # Emit in ordinal order (include_uris is already sorted by ordinal)
-    parts: List[str] = []
+    parts: List[Tuple[Optional[str], str]] = []
     if rule.include_uris:
         for uri in rule.include_uris:
             for val in prop_values.get(uri, []):
                 if rule.include_pred_name:
-                    parts.append(f"{_predicate_local_name(uri)} {val}")
+                    parts.append((uri, f"{_predicate_local_name(uri)} {val}"))
                 else:
-                    parts.append(val)
+                    parts.append((uri, val))
     else:
         # No explicit includes — use all (minus excludes), sorted for determinism
         for pred_uri in sorted(prop_values.keys()):
             for val in prop_values[pred_uri]:
                 if rule.include_pred_name:
-                    parts.append(f"{_predicate_local_name(pred_uri)} {val}")
+                    parts.append((pred_uri, f"{_predicate_local_name(pred_uri)} {val}"))
                 else:
-                    parts.append(val)
+                    parts.append((pred_uri, val))
 
     if type_description and type_description.strip():
-        parts.append(type_description.strip())
+        parts.append((None, type_description.strip()))
 
-    return separator.join(parts)
+    return parts
 
 
 def _build_all_properties(
@@ -244,7 +287,7 @@ LIMIT 1
 """
 
 SEARCH_MAPPING_PROPERTIES_SQL = """
-SELECT property_uri, property_role, ordinal
+SELECT property_uri, property_role, ordinal{weight_col}
 FROM {search_mapping_property}
 WHERE mapping_id = $1
 ORDER BY ordinal, property_id
@@ -282,9 +325,14 @@ async def resolve_search_mapping(
         include_pred_name=row["include_pred_name"] or False,
     )
 
-    # Fetch child property rows
+    # Fetch child property rows. `weight` only where the table has it: an
+    # install that has not run `migrate_fts_field_weights` indexes unweighted.
+    from vitalgraph.db.sparql_sql.fts_weights import WEIGHT_COLUMN, has_column
+    prop_table = f"{space_prefix(space_id)}_search_mapping_property"
+    with_weight = await has_column(conn, prop_table, WEIGHT_COLUMN)
     prop_sql = SEARCH_MAPPING_PROPERTIES_SQL.format(
-        search_mapping_property=f"{space_prefix(space_id)}_search_mapping_property",
+        search_mapping_property=prop_table,
+        weight_col=", weight" if with_weight else "",
     )
     prop_rows = await conn.fetch(prop_sql, row["mapping_id"])
     for pr in prop_rows:
@@ -292,6 +340,8 @@ async def resolve_search_mapping(
             rule.exclude_uris.add(pr["property_uri"])
         else:
             rule.include_uris.append(pr["property_uri"])
+            if with_weight and pr["weight"]:
+                rule.weights[pr["property_uri"]] = pr["weight"]
 
     return rule
 

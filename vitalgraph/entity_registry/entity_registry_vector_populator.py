@@ -95,6 +95,24 @@ def build_entity_search_text(entity: dict) -> str:
     return '. '.join(parts)
 
 
+def build_entity_weighted_texts(entity: dict) -> List[str]:
+    """The entity's FTS text per weight, [A, B, C, D] (`fts_weights`).
+
+    The name ranks A and the aliases B, so a query naming the entity outranks
+    one that only matches its description, type or location. Everything else
+    in `build_entity_search_text` is D, so the same words match as before.
+    """
+    full = build_entity_search_text(entity)
+    name = (entity.get('primary_name') or '').strip()
+    aliases = (entity.get('aliases_text') or '').strip()
+    rest = full
+    if name and rest.startswith(name):
+        rest = rest[len(name):].lstrip('. ')
+    if aliases:
+        rest = rest.replace(f"Aliases: {entity['aliases_text']}", "")
+    return [name, aliases.replace('|', ' | '), '', rest.strip('. ').strip()]
+
+
 def build_location_search_text(location: dict) -> str:
     """Build composite search text for a location.
 
@@ -268,16 +286,34 @@ class EntityRegistryVectorPopulator:
                 for idx, rec in enumerate(records)
             ])
 
-            # FTS table
-            await conn.executemany(f"""
-                INSERT INTO {FTS_ENTITY_TABLE} (subject_uuid, entity_id, search_text, updated_time)
-                VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
-                ON CONFLICT (subject_uuid) DO UPDATE
-                SET search_text = EXCLUDED.search_text, updated_time = CURRENT_TIMESTAMP
-            """, [
-                (str(rec[0]), rec[1], rec[2])
-                for rec in records
-            ])
+            # FTS table: field-weighted where the table has the column
+            # (`fts_weights`); a registry not yet migrated indexes unweighted.
+            from vitalgraph.db.sparql_sql.fts_weights import (
+                WEIGHTED_COLUMN, has_column, stamped_sql, warn_unmigrated)
+            if await has_column(conn, FTS_ENTITY_TABLE, WEIGHTED_COLUMN):
+                await conn.executemany(f"""
+                    INSERT INTO {FTS_ENTITY_TABLE}
+                        (subject_uuid, entity_id, search_text, search_text_weighted, updated_time)
+                    VALUES ($1, $2, $3, {stamped_sql("$4::text[]", "$3::text")}, CURRENT_TIMESTAMP)
+                    ON CONFLICT (subject_uuid) DO UPDATE
+                    SET search_text = EXCLUDED.search_text,
+                        search_text_weighted = EXCLUDED.search_text_weighted,
+                        updated_time = CURRENT_TIMESTAMP
+                """, [
+                    (str(rec[0]), rec[1], rec[2], build_entity_weighted_texts(rec[3]))
+                    for rec in records
+                ])
+            else:
+                warn_unmigrated(FTS_ENTITY_TABLE, WEIGHTED_COLUMN)
+                await conn.executemany(f"""
+                    INSERT INTO {FTS_ENTITY_TABLE} (subject_uuid, entity_id, search_text, updated_time)
+                    VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+                    ON CONFLICT (subject_uuid) DO UPDATE
+                    SET search_text = EXCLUDED.search_text, updated_time = CURRENT_TIMESTAMP
+                """, [
+                    (str(rec[0]), rec[1], rec[2])
+                    for rec in records
+                ])
 
             # Geo table (entity-level coordinates)
             geo_records = []

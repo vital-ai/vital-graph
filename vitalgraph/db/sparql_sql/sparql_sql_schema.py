@@ -1658,6 +1658,8 @@ class SparqlSQLSchema:
                 property_uri    VARCHAR(500) NOT NULL,
                 property_role   VARCHAR(20) NOT NULL DEFAULT 'include',
                 ordinal         INTEGER DEFAULT 0,
+                -- FTS weight A-D; NULL ranks as D (`fts_weights`).
+                weight          CHAR(1) CHECK (weight IN ('A', 'B', 'C', 'D')),
                 UNIQUE (mapping_id, property_uri),
                 FOREIGN KEY (mapping_id) REFERENCES {t['search_mapping']}(mapping_id) ON DELETE CASCADE
             )
@@ -2617,6 +2619,9 @@ class SparqlSQLSchema:
                 subject_uuid    UUID NOT NULL,
                 context_uuid    UUID NOT NULL,
                 search_text     TEXT,
+                -- Per-weight texts [A, B, C, D] when the mapping weights a
+                -- property above D; NULL otherwise (`fts_weights`).
+                search_text_weighted TEXT[],
                 tsv             tsvector,
                 updated_time    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (subject_uuid, context_uuid)
@@ -2636,23 +2641,7 @@ class SparqlSQLSchema:
             # The rarity weights read ANALYZE's element list (`fts_rarity`).
             stmts.append(tsv_statistics_sql(table, languages))
 
-        # Trigger function: concatenate tsvectors from all languages
-        tsv_expr = self._build_tsv_concat_expr(languages)
-        stmts.append(f'''CREATE OR REPLACE FUNCTION {trigger_fn}() RETURNS trigger AS $$
-BEGIN
-    NEW.tsv := {tsv_expr};
-    RETURN NEW;
-END
-$$ LANGUAGE plpgsql''')
-
-        stmts.append(
-            f'''DROP TRIGGER IF EXISTS {trigger_name} ON {table}'''
-        )
-        stmts.append(
-            f'''CREATE TRIGGER {trigger_name}
-                BEFORE INSERT OR UPDATE OF search_text ON {table}
-                FOR EACH ROW EXECUTE FUNCTION {trigger_fn}()'''
-        )
+        stmts += self.fts_trigger_sql(space_id, index_name, languages, weighted=True)
 
         return stmts
 
@@ -2665,26 +2654,75 @@ $$ LANGUAGE plpgsql''')
             f"DROP FUNCTION IF EXISTS {trigger_fn}() CASCADE",
         ]
 
-    @staticmethod
-    def _build_tsv_concat_expr(languages: List[str]) -> str:
-        """Build a SQL expression that concatenates tsvectors for all languages.
+    def fts_trigger_sql(
+        self, space_id: str, index_name: str, languages: List[str],
+        *, weighted: bool,
+    ) -> List[str]:
+        """The tsv trigger function and trigger of an FTS data table.
 
-        Example for ['english', 'spanish']:
+        `weighted` says the table has `search_text_weighted`; only then may the
+        body name it (`fts_weights`). Idempotent: CREATE OR REPLACE, and the
+        trigger is dropped and recreated so its column list is current.
+        """
+        return self.fts_trigger_sql_for_prefix(
+            space_prefix(space_id), index_name, languages, weighted=weighted)
+
+    def fts_trigger_sql_for_prefix(
+        self, prefix: str, index_name: str, languages: List[str],
+        *, weighted: bool,
+    ) -> List[str]:
+        """`fts_trigger_sql` from the table prefix, for tools that enumerate
+        tables rather than spaces (`migrate_fts_field_weights`)."""
+        table = f"{prefix}_fts_{index_name}"
+        trigger_fn = f"{prefix}_fts_{index_name}_tsv_trigger"
+        trigger_name = f"trg_{prefix}_fts_{index_name}_tsv"
+        tsv_expr = self._build_tsv_concat_expr(languages, weighted=weighted)
+        cols = "search_text, search_text_weighted" if weighted else "search_text"
+        return [
+            f'''CREATE OR REPLACE FUNCTION {trigger_fn}() RETURNS trigger AS $$
+BEGIN
+    NEW.tsv := {tsv_expr};
+    RETURN NEW;
+END
+$$ LANGUAGE plpgsql''',
+            f'''DROP TRIGGER IF EXISTS {trigger_name} ON {table}''',
+            f'''CREATE TRIGGER {trigger_name}
+                BEFORE INSERT OR UPDATE OF {cols} ON {table}
+                FOR EACH ROW EXECUTE FUNCTION {trigger_fn}()''',
+        ]
+
+    @staticmethod
+    def _build_tsv_concat_expr(languages: List[str], weighted: bool = False) -> str:
+        """The trigger's tsvector of `NEW`, over every language.
+
+        Example for ['english', 'spanish'], unweighted:
             to_tsvector('english'::regconfig, COALESCE(NEW.search_text, ''))
          || to_tsvector('spanish'::regconfig, COALESCE(NEW.search_text, ''))
+
+        `weighted=True` wraps that in a CASE that uses
+        `NEW.search_text_weighted` when it is set (`fts_weights.tsv_expr`).
         """
-        from .fts_languages import tsvector_expr
-        return tsvector_expr(languages, "COALESCE(NEW.search_text, '')",
-                             joiner="\n         || ")
+        from .fts_weights import tsv_expr
+        return tsv_expr(languages, "NEW.", weighted=weighted,
+                        joiner="\n         || ")
 
     @staticmethod
-    def build_tsv_batch_expr(languages: List[str], text_col: str = "search_text") -> str:
+    def build_tsv_batch_expr(languages: List[str], text_col: str = "search_text",
+                             weighted: bool = False) -> str:
         """Build a SQL expression for batch tsvector computation (no NEW. prefix).
 
         Used by the FTS populator for batch UPDATE after bulk insert.
         Example: to_tsvector('english'::regconfig, COALESCE(search_text, ''))
               || to_tsvector('spanish'::regconfig, COALESCE(search_text, ''))
+
+        `text_col` may be qualified (`t.search_text`); with `weighted=True` the
+        weighted column is read through the same qualifier.
         """
         from .fts_languages import tsvector_expr
-        return tsvector_expr(languages, f"COALESCE({text_col}, '')")
+        if not weighted:
+            return tsvector_expr(languages, f"COALESCE({text_col}, '')")
+        if not text_col.endswith("search_text"):
+            raise ValueError(f"text_col must name search_text, got {text_col!r}")
+        from .fts_weights import tsv_expr
+        return tsv_expr(languages, text_col[: -len("search_text")], weighted=True)
 

@@ -13,7 +13,7 @@ from ...model.search_mappings_model import (
     SearchMappingOut, SearchMappingPropertyOut, SearchMappingIndexOut,
     SearchMappingListResponse,
     CreateSearchMappingRequest, UpdateSearchMappingRequest,
-    AddIndexRequest, AddPropertyRequest, DeleteResponse,
+    AddIndexRequest, AddPropertyRequest, UpdatePropertyRequest, DeleteResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -176,6 +176,7 @@ class SearchMappingsClientEndpoint(BaseEndpoint):
         property_uri: str,
         property_role: str = "include",
         ordinal: int = 0,
+        weight: Optional[str] = None,
     ) -> SearchMappingPropertyOut:
         """Add a child property to a mapping.
 
@@ -185,6 +186,7 @@ class SearchMappingsClientEndpoint(BaseEndpoint):
             property_uri: Property URI
             property_role: Role: 'include' or 'exclude'
             ordinal: Sort order
+            weight: FTS weight 'A' (highest) to 'D' (the default)
 
         Returns:
             SearchMappingPropertyOut with created property details
@@ -195,12 +197,33 @@ class SearchMappingsClientEndpoint(BaseEndpoint):
             property_uri=property_uri,
             property_role=property_role,
             ordinal=ordinal,
+            weight=weight,
         )
         params = build_query_params(space_id=space_id)
         return await self._make_typed_request(
             "POST", f"{self._base_url()}/{mapping_id}/properties",
             SearchMappingPropertyOut,
             json=request.model_dump(), params=params,
+        )
+
+    async def set_property_weight(
+        self,
+        space_id: str,
+        mapping_id: int,
+        property_id: int,
+        weight: Optional[str],
+    ) -> SearchMappingPropertyOut:
+        """Set a property's FTS weight ('A'-'D'), or clear it with None.
+
+        Stored rows keep their old ranking until the FTS index is re-populated.
+        """
+        self._check_connection()
+        validate_required_params(space_id=space_id)
+        params = build_query_params(space_id=space_id)
+        return await self._make_typed_request(
+            "PUT", f"{self._base_url()}/{mapping_id}/properties/{property_id}",
+            SearchMappingPropertyOut,
+            json=UpdatePropertyRequest(weight=weight).model_dump(), params=params,
         )
 
     async def remove_property(

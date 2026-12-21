@@ -28,6 +28,7 @@ const SORT_OPTIONS: { label: string; value: string }[] = [
   { label: 'Status', value: 'http://vital.ai/ontology/vital-aimp#hasObjectStatusType' },
   { label: 'Entity type', value: 'http://vital.ai/ontology/haley-ai-kg#hasKGEntityType' },
   { label: 'Provenance', value: 'http://vital.ai/ontology/haley-ai-kg#hasKGProvenanceType' },
+  { label: 'Form type', value: 'http://vital.ai/ontology/haley-ai-kg#hasKGFormType' },
 ];
 
 interface KGEntity {
@@ -66,6 +67,7 @@ const KGEntities: React.FC = () => {
   const [statusFilter, setStatusFilter] = useState('');
   const [actionTypeFilter, setActionTypeFilter] = useState('');
   const [provenanceFilter, setProvenanceFilter] = useState('');
+  const [formTypeFilter, setFormTypeFilter] = useState('');
   const [createdAfter, setCreatedAfter] = useState('');
   const [createdBefore, setCreatedBefore] = useState('');
   const [modifiedAfter, setModifiedAfter] = useState('');
@@ -120,7 +122,7 @@ const KGEntities: React.FC = () => {
         buildEntityListQuery({
           itemsPerPage, currentPage, committedSearch, entityTypeFilter,
           sortBy, sortOrder, statusFilter, actionTypeFilter, provenanceFilter,
-          createdAfter, createdBefore, modifiedAfter, modifiedBefore,
+          formTypeFilter, createdAfter, createdBefore, modifiedAfter, modifiedBefore,
         }));
       if (isStale()) return;   // a newer fetch already answered
       const quads: Quad[] = data.results || [];
@@ -143,7 +145,7 @@ const KGEntities: React.FC = () => {
     }
   }, [selectedSpace, selectedGraph, itemsPerPage, currentPage, committedSearch,
       entityTypeFilter, sortBy, sortOrder, statusFilter, actionTypeFilter,
-      provenanceFilter, createdAfter, createdBefore, modifiedAfter,
+      provenanceFilter, formTypeFilter, createdAfter, createdBefore, modifiedAfter,
       modifiedBefore, beginRequest]);
 
   useEffect(() => { fetchEntities(); }, [fetchEntities]);
@@ -152,12 +154,13 @@ const KGEntities: React.FC = () => {
   // nothing to reset when a search or type filter is cleared — clearing one
   // used to silently drop the user's chosen sort.
   const filterCount = activeFilterCount({
-    statusFilter, actionTypeFilter, provenanceFilter,
+    statusFilter, actionTypeFilter, provenanceFilter, formTypeFilter,
     createdAfter, createdBefore, modifiedAfter, modifiedBefore,
   });
 
   const clearFilters = () => {
     setStatusFilter(''); setActionTypeFilter(''); setProvenanceFilter('');
+    setFormTypeFilter('');
     setCreatedAfter(''); setCreatedBefore('');
     setModifiedAfter(''); setModifiedBefore('');
     setCurrentPage(1);
@@ -323,6 +326,17 @@ const KGEntities: React.FC = () => {
               <TextInput id="f-prov" sizing="sm" placeholder="hasKGProvenanceType value"
                          value={provenanceFilter} data-testid="filter-provenance"
                          onChange={(e) => { setProvenanceFilter(e.target.value); setCurrentPage(1); }} />
+            </div>
+            <div>
+              {/* Entities written before the server stamped a form type have
+                  none until the install runs scripts/backfill_kg_form_types.py. */}
+              <Label htmlFor="f-form">Form type</Label>
+              <Select id="f-form" sizing="sm" value={formTypeFilter} data-testid="filter-form-type"
+                      onChange={(e) => { setFormTypeFilter(e.target.value); setCurrentPage(1); }}>
+                <option value="">Any</option>
+                <option value="DYNAMIC">DYNAMIC</option>
+                <option value="STRUCTURED">STRUCTURED</option>
+              </Select>
             </div>
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">

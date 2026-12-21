@@ -18,6 +18,7 @@ export interface EntityListUiState {
   statusFilter: string;
   actionTypeFilter: string;
   provenanceFilter: string;
+  formTypeFilter: string;
   createdAfter: string;
   createdBefore: string;
   modifiedAfter: string;
@@ -34,6 +35,7 @@ export interface EntityListQuery {
   status?: string;
   action_type?: string;
   provenance_type?: string;
+  form_type?: string;
   created_after?: string;
   created_before?: string;
   modified_after?: string;
@@ -59,6 +61,7 @@ export function buildEntityListQuery(ui: EntityListUiState): EntityListQuery {
     status: opt(ui.statusFilter),
     action_type: opt(ui.actionTypeFilter),
     provenance_type: opt(ui.provenanceFilter),
+    form_type: opt(ui.formTypeFilter),
     created_after: opt(ui.createdAfter),
     created_before: opt(ui.createdBefore),
     modified_after: opt(ui.modifiedAfter),
@@ -68,9 +71,9 @@ export function buildEntityListQuery(ui: EntityListUiState): EntityListQuery {
 
 /** How many property filters are set — drives the badge on the Filters button. */
 export function activeFilterCount(ui: Pick<EntityListUiState,
-  'statusFilter' | 'actionTypeFilter' | 'provenanceFilter' |
+  'statusFilter' | 'actionTypeFilter' | 'provenanceFilter' | 'formTypeFilter' |
   'createdAfter' | 'createdBefore' | 'modifiedAfter' | 'modifiedBefore'>): number {
   return [ui.statusFilter, ui.actionTypeFilter, ui.provenanceFilter,
-    ui.createdAfter, ui.createdBefore, ui.modifiedAfter,
+    ui.formTypeFilter, ui.createdAfter, ui.createdBefore, ui.modifiedAfter,
     ui.modifiedBefore].filter(Boolean).length;
 }

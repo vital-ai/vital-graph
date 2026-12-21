@@ -176,6 +176,10 @@ _FILTERABLE_ENTITY_PROPERTIES = {
     "http://vital.ai/ontology/vital-aimp#hasObjectStatusType":            "uri",
     "http://vital.ai/ontology/haley-ai-kg#hasKGActionTypeList":           "uri_list",
     "http://vital.ai/ontology/haley-ai-kg#hasKGProvenanceType":            "uri",
+    # Entity, or a client's DYNAMIC / STRUCTURED (`model/kg_form_types.py`).
+    # Entities written before the server stamped it carry none until
+    # `scripts/backfill_kg_form_types.py` runs on that install.
+    "http://vital.ai/ontology/haley-ai-kg#hasKGFormType":                  "uri",
 }
 
 # Allowed property URIs for entity_property sort type (derived from registry)

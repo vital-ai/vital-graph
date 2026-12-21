@@ -34,6 +34,8 @@ class SearchMappingPropertyDTO:
     property_uri: str
     property_role: str = "include"
     ordinal: int = 0
+    # FTS weight A-D, None = unset (ranks as D). See `fts_weights`.
+    weight: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -42,6 +44,7 @@ class SearchMappingPropertyDTO:
             'property_uri': self.property_uri,
             'property_role': self.property_role,
             'ordinal': self.ordinal,
+            'weight': self.weight,
         }
 
 
@@ -247,15 +250,19 @@ class SearchMappingManager:
         *,
         property_role: str = "include",
         ordinal: int = 0,
+        weight: Optional[str] = None,
     ) -> int:
         """Add a child property row.  Returns the property_id.
 
         Side-effect: if this is an 'include' property and the mapping's
         source_type is still 'default', automatically upgrades it to
         'properties' so the populator uses the explicit property list.
+
+        *weight* is the property's FTS weight, A-D (`fts_weights`).
         """
         pid, _ = await self.ensure_property(mapping_id, property_uri,
-                                            property_role=property_role, ordinal=ordinal)
+                                            property_role=property_role, ordinal=ordinal,
+                                            weight=weight)
         return pid
 
     async def ensure_property(
@@ -265,15 +272,25 @@ class SearchMappingManager:
         *,
         property_role: str = "include",
         ordinal: int = 0,
+        weight: Optional[str] = None,
     ) -> Tuple[int, bool]:
         """(property_id, created). A property already on the mapping is returned
         unchanged (the pair is unique), and the source_type upgrade below runs
-        only for a new one."""
+        only for a new one. *weight* likewise applies to a new property only;
+        `set_property_weight` changes an existing one."""
+        from vitalgraph.db.sparql_sql.fts_weights import normalize_weight
+        weight = normalize_weight(weight)
+        if weight is not None:
+            await self._require_weight_column()
         from .mapping_identity import ensure_property
         pid, created = await ensure_property(self.conn, self._property_table, mapping_id,
                                              property_uri, property_role, ordinal)
         if not created:
             return pid, False
+        if weight is not None:
+            await self.conn.execute(
+                f"UPDATE {self._property_table} SET weight = $1 WHERE property_id = $2",
+                weight, pid)
 
         # Auto-upgrade source_type when include properties are added
         if property_role == "include":
@@ -285,6 +302,42 @@ class SearchMappingManager:
             )
 
         return pid, True
+
+    async def set_property_weight(self, property_id: int,
+                                  weight: Optional[str]) -> Optional[SearchMappingPropertyDTO]:
+        """Set (or clear, with None) a property's FTS weight; None if no such row.
+
+        Stored text is not rewritten: the index ranks with the new weight only
+        after its subjects are re-populated (`POST .../fts-indexes/{name}/populate`).
+        """
+        from vitalgraph.db.sparql_sql.fts_weights import normalize_weight
+        weight = normalize_weight(weight)
+        await self._require_weight_column()
+        r = await self.conn.fetchrow(
+            f"UPDATE {self._property_table} SET weight = $1 "
+            f"WHERE property_id = $2 RETURNING *", weight, property_id)
+        return self._property_dto(r) if r is not None else None
+
+    async def _require_weight_column(self) -> None:
+        from vitalgraph.db.sparql_sql.fts_weights import (
+            WEIGHT_COLUMN, FtsWeightsNotMigrated, has_column)
+        if not await has_column(self.conn, self._property_table, WEIGHT_COLUMN):
+            raise FtsWeightsNotMigrated(
+                f"{self._property_table} has no {WEIGHT_COLUMN} column: run "
+                f"python -m vitalgraph.db.migrations.migrate_fts_field_weights "
+                f"--apply on this database")
+
+    @staticmethod
+    def _property_dto(r) -> SearchMappingPropertyDTO:
+        return SearchMappingPropertyDTO(
+            property_id=r["property_id"],
+            mapping_id=r["mapping_id"],
+            property_uri=r["property_uri"],
+            property_role=r["property_role"],
+            ordinal=r["ordinal"],
+            # Absent on a table that predates the column.
+            weight=r.get("weight"),
+        )
 
     async def remove_property(self, property_id: int) -> bool:
         """Remove a child property row by its property_id."""
@@ -301,13 +354,7 @@ class SearchMappingManager:
             f"WHERE mapping_id = $1 ORDER BY ordinal, property_id",
             mapping_id,
         )
-        return [SearchMappingPropertyDTO(
-            property_id=r["property_id"],
-            mapping_id=r["mapping_id"],
-            property_uri=r["property_uri"],
-            property_role=r["property_role"],
-            ordinal=r["ordinal"],
-        ) for r in rows]
+        return [self._property_dto(r) for r in rows]
 
     # ------------------------------------------------------------------
     # Index association CRUD

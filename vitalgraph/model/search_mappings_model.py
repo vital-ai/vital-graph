@@ -25,6 +25,9 @@ class SearchMappingPropertyOut(ResultStatus):
     property_uri: str
     property_role: str = "include"
     ordinal: int = 0
+    weight: Optional[str] = Field(
+        None, description="FTS weight A (highest) to D; null ranks as D. "
+        "Only full-text ranking reads it; hybrid search scores every weight alike.")
 
 
 class SearchMappingIndexOut(ResultStatus):
@@ -117,6 +120,15 @@ class AddPropertyRequest(BaseModel):
     property_uri: str = Field(..., description="Property URI to add")
     property_role: str = Field("include", description="Role: 'include' or 'exclude'")
     ordinal: int = Field(0, description="Sort order")
+    weight: Optional[str] = Field(
+        None, description="FTS weight: 'A' (highest), 'B', 'C' or 'D' (the default). "
+        "A name or label is typically A and a description B.")
+
+
+class UpdatePropertyRequest(BaseModel):
+    weight: Optional[str] = Field(
+        None, description="FTS weight 'A'-'D', or null to clear it (ranks as D). "
+        "Re-populate the FTS index for stored rows to use it.")
 
 
 class DeleteResponse(ResultStatus):

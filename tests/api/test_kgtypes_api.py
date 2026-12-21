@@ -167,8 +167,8 @@ class TestKGTypesGetByUris:
 # Search (keyword, FTS, vector, hybrid)
 # ---------------------------------------------------------------------------
 
-# Types created specifically for search tests — use KGEntityType so
-# hasKGEntityTypeDescription flows into the kgtype_default vector index.
+# Types created specifically for search tests — KGEntityTypes whose
+# hasName + hasKGraphDescription flow into the kgtype_default index.
 
 SEARCH_TYPES = None  # populated by fixture
 

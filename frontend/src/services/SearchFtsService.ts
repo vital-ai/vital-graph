@@ -68,6 +68,19 @@ class SearchFtsService {
     return this.client.searchMappings.addProperty(spaceId, mappingId, data) as any;
   }
 
+  /** Set (or clear, with null) a property's FTS weight. Throws on a refused
+   *  weight, with the server's message. */
+  async setMappingPropertyWeight(
+    spaceId: string, mappingId: number, propertyId: number, weight: string | null,
+  ): Promise<SearchMappingProperty> {
+    const res: any = await this.client.searchMappings.setPropertyWeight(
+      spaceId, mappingId, propertyId, weight);
+    if (res && res.success === false) {
+      throw new Error(res.message || 'Failed to set weight');
+    }
+    return res;
+  }
+
   async removeMappingProperty(spaceId: string, mappingId: number, propertyId: number): Promise<void> {
     await this.client.searchMappings.removeProperty(spaceId, mappingId, propertyId);
   }

@@ -1992,7 +1992,8 @@ class VitalGraphClient(VitalGraphClientInterface):
             status: Optional[str] = None, exclude_status: Optional[str] = None,
             created_after: Optional[str] = None, created_before: Optional[str] = None,
             modified_after: Optional[str] = None, modified_before: Optional[str] = None,
-            action_type: Optional[str] = None, provenance_type: Optional[str] = None):
+            action_type: Optional[str] = None, provenance_type: Optional[str] = None,
+            form_type: Optional[str] = None):
         """
         List KGEntities with pagination, filtering and sorting.
         
@@ -2007,7 +2008,8 @@ class VitalGraphClient(VitalGraphClientInterface):
             sort_by: Optional property URI to sort by
             sort_order: 'asc' or 'desc'
             status, exclude_status, created_after, created_before,
-            modified_after, modified_before, action_type, provenance_type:
+            modified_after, modified_before, action_type, provenance_type,
+            form_type:
                 Filters, as for KGEntitiesEndpoint.list_kgentities
             
         Returns:
@@ -2024,7 +2026,8 @@ class VitalGraphClient(VitalGraphClientInterface):
             sort_order=sort_order, status=status, exclude_status=exclude_status,
             created_after=created_after, created_before=created_before,
             modified_after=modified_after, modified_before=modified_before,
-            action_type=action_type, provenance_type=provenance_type)
+            action_type=action_type, provenance_type=provenance_type,
+            form_type=form_type)
 
     
     async def get_kgentity(self, space_id: str, graph_id: str, uri: Optional[str] = None,

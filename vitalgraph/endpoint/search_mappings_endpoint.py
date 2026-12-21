@@ -27,8 +27,9 @@ from ..model.search_mappings_model import (
     SearchMappingOut, SearchMappingPropertyOut, SearchMappingIndexOut,
     SearchMappingListResponse, SearchMappingIndexListResponse,
     CreateSearchMappingRequest, UpdateSearchMappingRequest,
-    AddIndexRequest, AddPropertyRequest, DeleteResponse,
+    AddIndexRequest, AddPropertyRequest, UpdatePropertyRequest, DeleteResponse,
 )
+from ..db.sparql_sql.fts_weights import FtsWeightsNotMigrated, InvalidFtsWeight
 from ..vectorization.search_mapping_manager import SearchMappingManager
 
 logger = logging.getLogger(__name__)
@@ -191,16 +192,26 @@ class SearchMappingsEndpoint:
                     property_role=body.property_role, ordinal=body.ordinal,
                     status=OperationStatus.NOT_FOUND, message="Mapping not found",
                 )
-            prop_id, created = await mgr.ensure_property(
-                mapping_id, body.property_uri,
-                property_role=body.property_role,
-                ordinal=body.ordinal,
-            )
+            try:
+                prop_id, created = await mgr.ensure_property(
+                    mapping_id, body.property_uri,
+                    property_role=body.property_role,
+                    ordinal=body.ordinal,
+                    weight=body.weight,
+                )
+            except (InvalidFtsWeight, FtsWeightsNotMigrated) as e:
+                return SearchMappingPropertyOut(
+                    property_id=0, mapping_id=mapping_id,
+                    property_uri=body.property_uri,
+                    property_role=body.property_role, ordinal=body.ordinal,
+                    status=OperationStatus.INVALID_REQUEST, message=str(e),
+                )
             if not created:
                 have = next(p for p in dto.properties if p.property_id == prop_id)
                 return SearchMappingPropertyOut(
                     property_id=prop_id, mapping_id=mapping_id, property_uri=have.property_uri,
                     property_role=have.property_role, ordinal=have.ordinal,
+                    weight=have.weight,
                     status=OperationStatus.ALREADY_EXISTS,
                     message="Property already on this mapping; unchanged",
                 )
@@ -210,7 +221,46 @@ class SearchMappingsEndpoint:
                 property_uri=body.property_uri,
                 property_role=body.property_role,
                 ordinal=body.ordinal,
+                weight=(body.weight or "").strip().upper() or None,
                 status=OperationStatus.CREATED,
+            )
+        finally:
+            await self._release(conn)
+
+    async def update_property(
+        self, space_id: str, mapping_id: int, property_id: int,
+        body: UpdatePropertyRequest, current_user: Dict,
+    ):
+        """Set or clear a property's FTS weight."""
+        require_space_write(current_user, space_id)
+        conn = await self._acquire()
+        try:
+            mgr = SearchMappingManager(conn, space_id)
+            dto = await mgr.get_mapping(mapping_id)
+            have = (next((p for p in dto.properties if p.property_id == property_id), None)
+                    if dto is not None else None)
+            if have is None:
+                return SearchMappingPropertyOut(
+                    property_id=property_id, mapping_id=mapping_id, property_uri="",
+                    status=OperationStatus.NOT_FOUND,
+                    message="Mapping not found" if dto is None else
+                    "Property not found on this mapping",
+                )
+            try:
+                p = await mgr.set_property_weight(property_id, body.weight)
+            except (InvalidFtsWeight, FtsWeightsNotMigrated) as e:
+                return SearchMappingPropertyOut(
+                    property_id=property_id, mapping_id=mapping_id,
+                    property_uri=have.property_uri, property_role=have.property_role,
+                    ordinal=have.ordinal, weight=have.weight,
+                    status=OperationStatus.INVALID_REQUEST, message=str(e),
+                )
+            return SearchMappingPropertyOut(
+                property_id=p.property_id, mapping_id=p.mapping_id,
+                property_uri=p.property_uri, property_role=p.property_role,
+                ordinal=p.ordinal, weight=p.weight,
+                status=OperationStatus.UPDATED,
+                message="Weight set; re-populate the FTS index to re-rank stored rows",
             )
         finally:
             await self._release(conn)
@@ -409,6 +459,23 @@ class SearchMappingsEndpoint:
         ):
             return await self.add_property(space_id, mapping_id, body, current_user)
 
+        @self.router.put(
+            "/search-mappings/{mapping_id}/properties/{property_id}",
+            response_model=SearchMappingPropertyOut,
+            tags=["Search Mappings"],
+            summary="Update Mapping Property (FTS weight)",
+        )
+        async def update_property_route(
+            mapping_id: int,
+            property_id: int,
+            body: UpdatePropertyRequest,
+            space_id: str = Query(..., description="Space ID"),
+            current_user: Dict = Depends(auth),
+        ):
+            return await self.update_property(
+                space_id, mapping_id, property_id, body, current_user,
+            )
+
         @self.router.delete(
             "/search-mappings/{mapping_id}/properties/{property_id}",
             response_model=DeleteResponse,
@@ -495,6 +562,7 @@ def _dto_to_out(dto, status: OperationStatus = OperationStatus.FOUND,
                 property_uri=p.property_uri,
                 property_role=p.property_role,
                 ordinal=p.ordinal,
+                weight=p.weight,
             )
             for p in dto.properties
         ],

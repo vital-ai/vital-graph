@@ -171,7 +171,7 @@ export class ApiService {
     status?: string; exclude_status?: string;
     created_after?: string; created_before?: string;
     modified_after?: string; modified_before?: string;
-    action_type?: string; provenance_type?: string;
+    action_type?: string; provenance_type?: string; form_type?: string;
   } = {}): Promise<QuadResponse> {
     return vgClient.kgentities.list(spaceId, graphId, {
       pageSize: options.page_size,
@@ -188,6 +188,7 @@ export class ApiService {
       modifiedBefore: options.modified_before,
       actionType: options.action_type,
       provenanceType: options.provenance_type,
+      formType: options.form_type,
     }) as any;
   }
 

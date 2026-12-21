@@ -303,16 +303,27 @@ async def _apply_search_mappings(conn, space_id, document, report, dry_run):
 
 
 async def _reconcile_properties(mgr, mapping_id, want, label, report) -> None:
-    """Add the document's properties that are missing. Never removes."""
-    have = {(p.property_uri, p.property_role, p.ordinal)
-            for p in await mgr.list_properties(mapping_id)}
+    """Add the document's properties that are missing. Never removes.
+
+    A property's FTS `weight` is set where the document gives one and the
+    space's differs; a document without weights leaves them alone (merge).
+    """
+    current = await mgr.list_properties(mapping_id)
+    have = {(p.property_uri, p.property_role, p.ordinal) for p in current}
+    weight_of = {p.property_uri: (p.property_id, p.weight) for p in current}
     for p in want.get("properties") or []:
         triple = (p.get("property_uri"), p.get("property_role", "include"),
                   p.get("ordinal", 0))
+        weight = p.get("weight")
         if triple in have:
+            pid, cur = weight_of.get(triple[0], (None, None))
+            if weight is not None and pid is not None and cur != weight:
+                await mgr.set_property_weight(pid, weight)
+                report["updated"].append(f"mapping/{label}/property/{triple[0]}/weight")
             continue
         await mgr.add_property(mapping_id, triple[0],
-                               property_role=triple[1], ordinal=triple[2])
+                               property_role=triple[1], ordinal=triple[2],
+                               weight=weight)
         report["updated"].append(f"mapping/{label}/property/{triple[0]}")
 
 

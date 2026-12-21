@@ -196,6 +196,20 @@ const SearchMappingDetail: React.FC = () => {
     }
   };
 
+  // Set a property's FTS weight ('' clears it)
+  const handleSetWeight = async (propertyId: number, weight: string) => {
+    if (!spaceId || !mapping) return;
+    setError(null);
+    try {
+      await searchFtsService.setMappingPropertyWeight(
+        spaceId, mapping.mapping_id, propertyId, weight || null);
+      setSuccess('Weight set. Re-populate the FTS index to re-rank stored rows.');
+      loadMapping();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Failed to set weight');
+    }
+  };
+
   // Create index and associate with mapping
   const handleAddIndex = async () => {
     if (!spaceId || !mapping || !addIndexName) return;
@@ -475,6 +489,21 @@ const SearchMappingDetail: React.FC = () => {
                   <Badge color={PROPERTY_ROLE_COLORS[prop.property_role] || 'gray'}>
                     {prop.property_role}
                   </Badge>
+                  {prop.property_role === 'include' && (
+                    <Select
+                      sizing="sm"
+                      value={prop.weight ?? ''}
+                      onChange={(e) => handleSetWeight(prop.property_id, e.target.value)}
+                      title="Full-text weight: A ranks highest, D (the default) lowest"
+                      data-testid={`property-weight-${prop.property_id}`}
+                    >
+                      <option value="">weight D (default)</option>
+                      <option value="A">weight A</option>
+                      <option value="B">weight B</option>
+                      <option value="C">weight C</option>
+                      <option value="D">weight D</option>
+                    </Select>
+                  )}
                   <Button
                     size="xs"
                     color="failure"

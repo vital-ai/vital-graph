@@ -28,6 +28,8 @@ export interface ListKGEntitiesOptions {
   modifiedBefore?: string;
   actionType?: string;
   provenanceType?: string;
+  /** `hasKGFormType`: 'DYNAMIC', 'STRUCTURED' (the ontology's KGFormType values) or a full URI. */
+  formType?: string;
   /** Batch-fetch by id, the `id`/`uri` pair's list form. */
   idList?: string[];
 }
@@ -58,6 +60,7 @@ export class KGEntitiesEndpoint extends BaseEndpoint {
         modified_before: options.modifiedBefore,
         action_type: options.actionType,
         provenance_type: options.provenanceType,
+        form_type: options.formType,
         id_list: options.idList?.length ? options.idList.join(',') : undefined,
       },
     });

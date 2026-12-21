@@ -238,7 +238,12 @@ async def update_fts_languages(
     fts_index_table = f"{space_prefix(space_id)}_fts_index"
     schema = SparqlSQLSchema()
     trigger_fn = f"{space_prefix(space_id)}_fts_{index_name}_tsv_trigger"
-    tsv_expr = schema._build_tsv_concat_expr(languages)
+    # The body may name `search_text_weighted` only if the table has it
+    # (`fts_weights`): an unmigrated table keeps the unweighted body.
+    from vitalgraph.db.sparql_sql.fts_weights import WEIGHTED_COLUMN, has_column
+    weighted = await has_column(
+        conn, schema.fts_table_name(space_id, index_name), WEIGHTED_COLUMN)
+    tsv_expr = schema._build_tsv_concat_expr(languages, weighted=weighted)
 
     async with conn.transaction():
         result = await conn.execute(
@@ -292,6 +297,7 @@ async def refresh_fts_tsv(
     transaction unless the caller holds one), so no single statement grows with
     the table. Idempotent: a batch recomputes from `search_text`, so an
     interrupted refresh is completed by running it again from the start.
+    Recomputes from `search_text_weighted` where a row has it (`fts_weights`).
 
     *languages* defaults to the index's registry row. *progress*, if given, is
     called with the running total after each batch.
@@ -303,7 +309,10 @@ async def refresh_fts_tsv(
         languages = info["languages"]
     batch_size = max(1, int(batch_size))
     table = SparqlSQLSchema.fts_table_name(space_id, index_name)
-    expr = SparqlSQLSchema.build_tsv_batch_expr(languages, "t.search_text")
+    from vitalgraph.db.sparql_sql.fts_weights import WEIGHTED_COLUMN, has_column
+    expr = SparqlSQLSchema.build_tsv_batch_expr(
+        languages, "t.search_text",
+        weighted=await has_column(conn, table, WEIGHTED_COLUMN))
     first = (f"SELECT subject_uuid, context_uuid FROM {table} "
              f"ORDER BY subject_uuid, context_uuid LIMIT {batch_size}")
     after = (f"SELECT subject_uuid, context_uuid FROM {table} "

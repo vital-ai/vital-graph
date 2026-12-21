@@ -16,7 +16,11 @@ export interface SearchMappingProperty {
   property_uri: string;
   property_role: SearchPropertyRole;
   ordinal: number;
+  /** FTS weight 'A' (highest) to 'D'; null ranks as D. */
+  weight?: SearchFtsWeight | null;
 }
+
+export type SearchFtsWeight = 'A' | 'B' | 'C' | 'D';
 
 export type IndexType = 'vector' | 'fts';
 

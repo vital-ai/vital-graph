@@ -310,7 +310,7 @@ class TestAddingCjkToAnIndex:
         assert await ensure_fts_index(pg_conn, test_space, "atomic", ["english"])
         monkeypatch.setattr(
             fts_index_lifecycle.SparqlSQLSchema, "_build_tsv_concat_expr",
-            staticmethod(lambda langs: "this is not sql"))
+            staticmethod(lambda langs, **_kw: "this is not sql"))
         with pytest.raises(Exception):
             await update_fts_languages(pg_conn, test_space, "atomic", ["english", "cjk"])
         assert (await get_fts_index(pg_conn, test_space, "atomic"))["languages"] == ["english"]

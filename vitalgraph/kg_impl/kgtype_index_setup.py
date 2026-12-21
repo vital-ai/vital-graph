@@ -26,15 +26,37 @@ DEFAULT_DESCRIPTION = "KG Type embeddings for type search (entity, frame, slot t
 # Property URIs
 PROP_NAME = "http://vital.ai/ontology/vital-core#hasName"
 PROP_DESCRIPTION = "http://vital.ai/ontology/haley-ai-kg#hasKGraphDescription"
-PROP_ENTITY_TYPE_DESC = "http://vital.ai/ontology/haley-ai-kg#hasKGEntityTypeDescription"
-PROP_FRAME_TYPE_DESC = "http://vital.ai/ontology/haley-ai-kg#hasKGFrameTypeDescription"
 PROP_SLOT_TYPE_NAME = "http://vital.ai/ontology/haley-ai-kg#hasKGSlotTypeName"
 PROP_SLOT_TYPE_LABEL = "http://vital.ai/ontology/haley-ai-kg#hasKGSlotTypeLabel"
 
-# Type URIs for per-type override mappings
+# FTS weights (`fts_weights`): a type's name or label ranks A, its descriptions
+# B; anything else (e.g. linked documentation) stays D. Full-text type search
+# then ranks "Certainty" first for "certain" rather than types whose
+# description repeats the word. Hybrid search ignores field weights.
+DEFAULT_WEIGHTS = {
+    PROP_NAME: "A",
+    PROP_SLOT_TYPE_NAME: "A",
+    PROP_SLOT_TYPE_LABEL: "A",
+    PROP_DESCRIPTION: "B",
+}
+
 TYPE_URI_ENTITY = "http://vital.ai/ontology/haley-ai-kg#KGEntityType"
 TYPE_URI_FRAME = "http://vital.ai/ontology/haley-ai-kg#KGFrameType"
 TYPE_URI_SLOT = "http://vital.ai/ontology/haley-ai-kg#KGSlotType"
+
+# Older versions also created KGEntityType and KGFrameType mappings. Each added
+# one property to the base mapping: hasKGEntityTypeDescription /
+# hasKGFrameTypeDescription. The ontology declares those on INSTANCES (KGEntity,
+# KGFrame), not on the type classes, and VitalSigns refuses them on a type
+# object, so they never matched and the mappings indexed exactly what the base
+# mapping does. A type's description is hasKGraphDescription
+# (constants.TYPE_GRAPH_DESCRIPTION_PROPERTY). `remove_redundant_type_mappings`
+# deletes them from existing spaces.
+REDUNDANT_TYPE_MAPPINGS = (TYPE_URI_ENTITY, TYPE_URI_FRAME)
+DEAD_TYPE_PROPERTIES = (
+    "http://vital.ai/ontology/haley-ai-kg#hasKGEntityTypeDescription",
+    "http://vital.ai/ontology/haley-ai-kg#hasKGFrameTypeDescription",
+)
 
 
 async def ensure_kgtype_index(
@@ -135,10 +157,11 @@ async def ensure_kgtype_mappings(conn, space_id: str) -> bool:
     Ensure search mappings exist for KG Type search.
 
     Creates:
-      - Base mapping (all KGTypes): hasName + hasKGraphDescription
-      - KGEntityType override: + hasKGEntityTypeDescription
-      - KGFrameType override: + hasKGFrameTypeDescription
-      - KGSlotType override: + hasKGSlotTypeName + hasKGSlotTypeLabel
+      - Base mapping (every KG type): hasName + hasKGraphDescription
+      - KGSlotType override: + hasKGSlotTypeName + hasKGSlotTypeLabel, the
+        only type class the ontology gives other text properties
+
+    Entity, frame and relation types use the base mapping.
 
     Returns:
         True if all mappings created/exist, False on error.
@@ -147,20 +170,10 @@ async def ensure_kgtype_mappings(conn, space_id: str) -> bool:
     property_table = f"{space_prefix(space_id)}_search_mapping_property"
 
     mapping_defs = [
-        # Base mapping (covers KGRelationType and any type without a specific override)
+        # Base mapping (any type without a specific override)
         {
             "type_uri": None,
             "properties": [PROP_NAME, PROP_DESCRIPTION],
-        },
-        # KGEntityType
-        {
-            "type_uri": TYPE_URI_ENTITY,
-            "properties": [PROP_NAME, PROP_DESCRIPTION, PROP_ENTITY_TYPE_DESC],
-        },
-        # KGFrameType
-        {
-            "type_uri": TYPE_URI_FRAME,
-            "properties": [PROP_NAME, PROP_DESCRIPTION, PROP_FRAME_TYPE_DESC],
         },
         # KGSlotType
         {
@@ -202,7 +215,7 @@ async def ensure_kgtype_mappings(conn, space_id: str) -> bool:
                 type_uri, KGTYPE_INDEX_NAME,
             )
 
-            # Add properties
+            # Add properties (with their FTS weight where the table has the column)
             for ordinal, prop_uri in enumerate(mdef["properties"], start=1):
                 await conn.execute(
                     f"""
@@ -212,6 +225,7 @@ async def ensure_kgtype_mappings(conn, space_id: str) -> bool:
                     """,
                     mapping_id, prop_uri, ordinal,
                 )
+            await _ensure_default_weights(conn, space_id, mapping_id)
 
             label = type_uri.rsplit("#", 1)[-1] if type_uri else "base"
             logger.info(
@@ -224,6 +238,97 @@ async def ensure_kgtype_mappings(conn, space_id: str) -> bool:
     except Exception as e:
         logger.error("Error creating kgtype_default mappings for %s: %s", space_id, e)
         return False
+
+
+async def _ensure_default_weights(conn, space_id: str,
+                                  mapping_id: Optional[int] = None) -> int:
+    """Give kgtype_default mapping properties their `DEFAULT_WEIGHTS`; return
+    how many properties changed.
+
+    Only mappings with NO weight on any property are touched, so weights an
+    operator set are never overwritten. (To keep a mapping unweighted, set
+    one of its properties to D explicitly.) A no-op, returning 0, on a database without the
+    `weight` column (`migrate_fts_field_weights` not run).
+    """
+    from vitalgraph.db.sparql_sql.fts_weights import WEIGHT_COLUMN, has_column
+    p = space_prefix(space_id)
+    if not await has_column(conn, f"{p}_search_mapping_property", WEIGHT_COLUMN):
+        return 0
+    res = await conn.execute(
+        f"""
+        UPDATE {p}_search_mapping_property mp
+        SET weight = w.weight
+        FROM unnest($2::text[], $3::text[]) AS w(property_uri, weight),
+             {p}_search_mapping m
+        WHERE mp.mapping_id = m.mapping_id
+          AND m.mapping_type = 'kgtype' AND m.index_name = $1
+          AND ($4::int IS NULL OR m.mapping_id = $4)
+          AND mp.property_uri = w.property_uri
+          AND mp.property_role = 'include'
+          AND NOT EXISTS (SELECT 1 FROM {p}_search_mapping_property x
+                          WHERE x.mapping_id = m.mapping_id AND x.weight IS NOT NULL)
+        """,
+        KGTYPE_INDEX_NAME, list(DEFAULT_WEIGHTS), list(DEFAULT_WEIGHTS.values()),
+        mapping_id)
+    return int(res.split()[-1])
+
+
+async def _mapping_shapes(conn, space_id: str) -> dict:
+    """{type_uri or '': what decides the search text} for the space's
+    kgtype_default mappings: the mapping settings and its (property, role,
+    weight) rows, less `DEAD_TYPE_PROPERTIES` (they never matched)."""
+    from vitalgraph.db.sparql_sql.fts_weights import WEIGHT_COLUMN, has_column
+    p = space_prefix(space_id)
+    weight = ("coalesce(mp.weight, '')"
+              if await has_column(conn, f"{p}_search_mapping_property", WEIGHT_COLUMN)
+              else "''")
+    rows = await conn.fetch(
+        f"""
+        SELECT coalesce(m.type_uri, '') AS t, m.mapping_id, m.enabled, m.source_type,
+               m.separator, m.include_pred_name,
+               coalesce(array_agg(mp.property_uri || '|' || mp.property_role || '|' || {weight}
+                                  ORDER BY mp.property_uri, mp.property_role)
+                        FILTER (WHERE mp.property_id IS NOT NULL
+                                AND mp.property_uri <> ALL($2::text[])),
+                        '{{}}') AS props
+        FROM {p}_search_mapping m
+        LEFT JOIN {p}_search_mapping_property mp ON mp.mapping_id = m.mapping_id
+        WHERE m.mapping_type = 'kgtype' AND m.index_name = $1
+        GROUP BY m.mapping_id
+        """,
+        KGTYPE_INDEX_NAME, list(DEAD_TYPE_PROPERTIES))
+    return {r["t"]: (r["mapping_id"], (r["enabled"], r["source_type"], r["separator"],
+                                       r["include_pred_name"], tuple(r["props"])))
+            for r in rows}
+
+
+async def remove_redundant_type_mappings(conn, space_id: str) -> dict:
+    """Delete the space's KGEntityType and KGFrameType kgtype_default mappings
+    (`REDUNDANT_TYPE_MAPPINGS`), with their property and routing rows.
+    Idempotent.
+
+    Returns `{removed, text_changed}`. `text_changed` is True when a removed
+    mapping did not index the same text as the base mapping (an operator
+    customised it), so the caller must re-index the types. A mapping as older
+    versions created it differs from the base only by a dead property, so
+    removing it changes nothing.
+    """
+    plan = await plan_redundant_type_mappings(conn, space_id)
+    if plan["mapping_ids"]:
+        await conn.execute(
+            f"DELETE FROM {space_prefix(space_id)}_search_mapping "
+            f"WHERE mapping_id = ANY($1::int[])", plan["mapping_ids"])
+    return {"removed": len(plan["mapping_ids"]), "text_changed": plan["text_changed"]}
+
+
+async def plan_redundant_type_mappings(conn, space_id: str) -> dict:
+    """What `remove_redundant_type_mappings` would do, without doing it:
+    `{mapping_ids, text_changed}`."""
+    shapes = await _mapping_shapes(conn, space_id)
+    base = shapes.get("", (None, None))[1]
+    gone = [shapes[t] for t in REDUNDANT_TYPE_MAPPINGS if t in shapes]
+    return {"mapping_ids": [mid for mid, _ in gone],
+            "text_changed": any(shape != base for _, shape in gone)}
 
 
 async def setup_kgtype_search(conn, space_id: str) -> bool:
@@ -255,7 +360,9 @@ async def setup_kgtype_search(conn, space_id: str) -> bool:
 # Provisioning an existing space through the API (kgtypes_as_graph_objects V4)
 # ---------------------------------------------------------------------------
 
-EXPECTED_MAPPINGS = 4   # base + KGEntityType + KGFrameType + KGSlotType (ensure_kgtype_mappings)
+# The mappings `ensure_kgtype_mappings` creates: base ('') and KGSlotType.
+REQUIRED_MAPPINGS = ("", TYPE_URI_SLOT)
+EXPECTED_MAPPINGS = len(REQUIRED_MAPPINGS)
 _RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 
 
@@ -271,7 +378,9 @@ async def kgtype_search_status(conn, space_id: str) -> dict:
         f"{p}_vec_{KGTYPE_INDEX_NAME}", f"{p}_fts_{KGTYPE_INDEX_NAME}")
     mappings = await conn.fetchval(
         f"SELECT count(DISTINCT coalesce(type_uri, '')) FROM {p}_search_mapping "
-        f"WHERE mapping_type = 'kgtype' AND index_name = $1", KGTYPE_INDEX_NAME)
+        f"WHERE mapping_type = 'kgtype' AND index_name = $1 "
+        f"AND coalesce(type_uri, '') = ANY($2::text[])",
+        KGTYPE_INDEX_NAME, list(REQUIRED_MAPPINGS))
     vector_index = bool(vec_row) and vec_table
     fts_index = bool(fts_row) and fts_table
     n_maps, with_doc = await _documentation_state(conn, space_id)
@@ -349,7 +458,7 @@ async def provision_kgtype_search(conn, space_id: str,
     """Give an existing space KG type search, idempotently.
 
     In one transaction, serialized per space by an advisory lock: create
-    whatever of the `kgtype_default` vector index, FTS index and four mappings
+    whatever of the `kgtype_default` vector index, FTS index and two mappings
     is missing (the `ensure_*` functions skip what exists, so a re-run creates
     nothing and no duplicate mappings), then queue the space's existing KG type
     objects for indexing — only when something was created or changed.
@@ -358,8 +467,14 @@ async def provision_kgtype_search(conn, space_id: str,
     documentation (`hasKGDocumentContent` through `Edge_hasKGEdge`) in their
     search text, on every kgtype mapping; None leaves it as it is.
 
-    Returns `{created, documentation_changed, before, after, queued}`; raises on
-    failure (nothing is kept: the transaction rolls back).
+    Mappings with no FTS weights get `DEFAULT_WEIGHTS` (`_ensure_default_weights`),
+    and the types are re-queued so their stored rows pick them up. The
+    KGEntityType / KGFrameType mappings older versions created are removed
+    (`remove_redundant_type_mappings`); the types are re-queued only if one of
+    them indexed different text from the base mapping.
+
+    Returns `{created, documentation_changed, weights_changed,
+    type_mappings_removed, before, after, queued}`; raises on failure (nothing is kept: the transaction rolls back).
     """
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock(hashtext($1))",
@@ -377,14 +492,19 @@ async def provision_kgtype_search(conn, space_id: str,
         doc_changed = False
         if include_documentation is not None:
             doc_changed = await _set_documentation(conn, space_id, include_documentation)
+        # Spaces set up before field weighting get the default weights here.
+        weights_changed = await _ensure_default_weights(conn, space_id) > 0
+        removed = await remove_redundant_type_mappings(conn, space_id)
         after = await kgtype_search_status(conn, space_id)
         if not after["ready"]:
             raise RuntimeError(f"KG type search incomplete after setup: {after}")
         queued = 0
-        if created or doc_changed:
+        if created or doc_changed or weights_changed or removed["text_changed"]:
             queued = await _enqueue_existing_types(conn, space_id)
     if doc_changed:
         from vitalgraph.vectorization.kgtype_documentation import forget
         forget(space_id)
     return {"created": created, "documentation_changed": doc_changed,
+            "weights_changed": weights_changed,
+            "type_mappings_removed": removed["removed"],
             "before": before, "after": after, "queued": queued}

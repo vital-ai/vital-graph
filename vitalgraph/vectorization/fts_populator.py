@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from vitalgraph.db.sparql_sql.sparql_sql_schema import SparqlSQLSchema
 from vitalgraph.vectorization.search_text_builder import (
     MappingRule,
-    build_search_text,
+    build_weighted_search_texts,
     fetch_literal_properties,
     fetch_literal_properties_batch,
     resolve_search_mapping,
@@ -34,6 +34,7 @@ from vitalgraph.vectorization.kgtype_description_lookup import (
     KGTypeDescriptionLookup,
 )
 from vitalgraph.db.sparql_sql.space_names import space_prefix
+from vitalgraph.db.sparql_sql.fts_weights import stamped_sql as _stamped_sql
 
 logger = logging.getLogger(__name__)
 
@@ -54,13 +55,50 @@ class FTSPopulationStats:
 # Core upsert/delete SQL
 # -----------------------------------------------------------------------
 
+# `tsv = NULL` on conflict is load-bearing for the FULL population, which
+# disables the tsv trigger and then computes `tsv` only `WHERE tsv IS NULL`.
+# Without it a row that already existed kept its OLD tsvector, so re-populating
+# after a mapping change (a new property, a new weight) left every existing row
+# ranked and matched by the old text. With the trigger enabled (incremental
+# writes) the trigger recomputes it in the same statement, so it costs nothing.
 UPSERT_FTS_SQL = """
 INSERT INTO {fts_table} (subject_uuid, context_uuid, search_text, updated_time)
 VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
 ON CONFLICT (subject_uuid, context_uuid)
 DO UPDATE SET search_text = EXCLUDED.search_text,
+              tsv = NULL,
               updated_time = EXCLUDED.updated_time
 """
+
+# The same, for a table with `search_text_weighted` (`fts_weights`). $4 is NULL
+# for an unweighted rule, which is what makes the trigger take the old path.
+# Otherwise the stored array gets the fingerprint of the stored search_text.
+UPSERT_FTS_WEIGHTED_SQL = """
+INSERT INTO {fts_table} (subject_uuid, context_uuid, search_text,
+                         search_text_weighted, updated_time)
+VALUES ($1, $2, $3, %s, CURRENT_TIMESTAMP)
+ON CONFLICT (subject_uuid, context_uuid)
+DO UPDATE SET search_text = EXCLUDED.search_text,
+              search_text_weighted = EXCLUDED.search_text_weighted,
+              tsv = NULL,
+              updated_time = EXCLUDED.updated_time
+""" % _stamped_sql("$4::text[]", "$3::text")
+
+
+async def _weighted_upsert(conn, fts_table: str,
+                           rule: Optional[MappingRule]) -> Tuple[str, bool]:
+    """(upsert SQL, table has the weighted column) for `fts_table`.
+
+    A rule with weights on a table without the column is indexed unweighted,
+    and logged once, rather than failed (`fts_weights.warn_unmigrated`).
+    """
+    from vitalgraph.db.sparql_sql.fts_weights import (
+        WEIGHTED_COLUMN, has_column, is_weighted, warn_unmigrated)
+    present = await has_column(conn, fts_table, WEIGHTED_COLUMN)
+    if not present and rule is not None and is_weighted(rule.weights):
+        warn_unmigrated(fts_table, WEIGHTED_COLUMN)
+    sql = UPSERT_FTS_WEIGHTED_SQL if present else UPSERT_FTS_SQL
+    return sql.format(fts_table=fts_table), present
 
 DELETE_FTS_SQL = """
 DELETE FROM {fts_table}
@@ -294,7 +332,9 @@ async def populate_fts_index(
 
         # For full population: batch-compute tsvectors via SQL
         if is_full_population and stats.rows_stored > 0:
-            tsv_expr = SparqlSQLSchema.build_tsv_batch_expr(languages)
+            from vitalgraph.db.sparql_sql.fts_weights import WEIGHTED_COLUMN, has_column
+            tsv_expr = SparqlSQLSchema.build_tsv_batch_expr(
+                languages, weighted=await has_column(conn, fts_table, WEIGHTED_COLUMN))
             await conn.execute(
                 f"UPDATE {fts_table} SET tsv = {tsv_expr} WHERE tsv IS NULL"
             )
@@ -353,7 +393,7 @@ async def _process_fts_batch(
             desc_map = await type_lookup.get_descriptions_batch(conn, unique_type_uris)
 
     # 3. Build search_text and upsert
-    upsert_sql = UPSERT_FTS_SQL.format(fts_table=fts_table)
+    upsert_sql, weighted_col = await _weighted_upsert(conn, fts_table, mapping_rule)
     rows: List[Tuple] = []
     for subj_uuid in subject_uuids:
         stats.subjects_processed += 1
@@ -375,11 +415,13 @@ async def _process_fts_batch(
             stats.subjects_skipped += 1
             continue
 
-        text = build_search_text(props, mapping_rule, type_description=type_desc)
+        text, weighted = build_weighted_search_texts(
+            props, mapping_rule, type_description=type_desc)
         if not text.strip():
             stats.subjects_skipped += 1
             continue
-        rows.append((subj_uuid, context_uuid, text))
+        rows.append((subj_uuid, context_uuid, text, weighted) if weighted_col
+                    else (subj_uuid, context_uuid, text))
 
     # ONE round trip for the batch, not one per subject.
     #
@@ -464,16 +506,16 @@ async def update_subject_fts(
             await delete_subject_fts(conn, space_id, index_name, subject_uuid, context_uuid)
             return True
 
-        text = build_search_text(props, mapping_rule, type_description=type_desc)
+        text, weighted = build_weighted_search_texts(
+            props, mapping_rule, type_description=type_desc)
         if not text.strip():
             await delete_subject_fts(conn, space_id, index_name, subject_uuid, context_uuid)
             return True
 
         # Upsert (trigger will handle tsvector)
-        await conn.execute(
-            UPSERT_FTS_SQL.format(fts_table=fts_table),
-            subject_uuid, context_uuid, text,
-        )
+        upsert_sql, weighted_col = await _weighted_upsert(conn, fts_table, mapping_rule)
+        args = (subject_uuid, context_uuid, text) + ((weighted,) if weighted_col else ())
+        await conn.execute(upsert_sql, *args)
         return True
 
     except Exception as e:

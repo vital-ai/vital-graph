@@ -88,6 +88,10 @@ SORTABLE_PROPERTY_URIS = (
     f"{AIMP}hasObjectStatusType",
     f"{HALEY}hasKGActionTypeList",
     f"{HALEY}hasKGProvenanceType",
+    # Added with the entity form-type filter (kg_model_plan.md §3.6). Existing
+    # tables gain its rows through every write's re-derive and, for entities
+    # that already carried one, the maintenance loop's coverage repair.
+    f"{HALEY}hasKGFormType",
 )
 
 # Deterministic UUID namespace (same as sparql_sql_space_impl).

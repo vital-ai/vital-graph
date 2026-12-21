@@ -982,20 +982,29 @@ def _resolve_fts_normalization(index_name: str, ctx) -> int:
         return 0
 
 
-def _rank_expr(tsv_col: str, tsquery: str, norm: int) -> str:
+def _rank_expr(tsv_col: str, tsquery: str, norm: int,
+               equal_weights: bool = False) -> str:
     """`ts_rank_cd(...)`, with the normalization argument only when non-zero.
 
     Omitted at 0 so the emitted SQL is unchanged for every index that has not
     opted in — which keeps existing baselines and their recorded plans
     comparable.
+
+    `equal_weights` passes `fts_weights.EQUAL_RANK_WEIGHTS`, which scores a
+    field-weighted tsvector as if it were unweighted (hybrid search).
     """
+    w = ""
+    if equal_weights:
+        from .fts_weights import EQUAL_RANK_WEIGHTS
+        w = f"{EQUAL_RANK_WEIGHTS}, "
     if norm:
-        return f"ts_rank_cd({tsv_col}, {tsquery}, {int(norm)})"
-    return f"ts_rank_cd({tsv_col}, {tsquery})"
+        return f"ts_rank_cd({w}{tsv_col}, {tsquery}, {int(norm)})"
+    return f"ts_rank_cd({w}{tsv_col}, {tsquery})"
 
 
 def _lexical_rank_sql(tsv_col: str, index: str, languages: List[str],
-                      search_text: str, tsquery: str, ctx) -> str:
+                      search_text: str, tsquery: str, ctx,
+                      equal_weights: bool = False) -> str:
     """The full-text score of a ranked text call, for every site that ranks.
 
     `ts_rank_cd` over the whole query, as before, UNLESS the index has `cjk`
@@ -1005,12 +1014,15 @@ def _lexical_rank_sql(tsv_col: str, index: str, languages: List[str],
     on DRCD), plus `ts_rank_cd` over the index's OTHER languages, so Latin words
     in a mixed query still count. Without weights (no statistics yet, an install
     without the function) it is exactly the previous expression.
+
+    `equal_weights` ignores FIELD weights (`fts_weights`): hybrid search ranks
+    with it, so its lexical arm scores what it scored before field weighting.
     """
     norm = _resolve_fts_normalization(index, ctx)
     weights = (getattr(getattr(ctx, "aliases", None), "cjk_weights", None)
                or {}).get((index, search_text))
     if not weights:
-        return _rank_expr(tsv_col, tsquery, norm)
+        return _rank_expr(tsv_col, tsquery, norm, equal_weights)
     from .fts_languages import CJK, tsquery_expr
     from .fts_rarity import cjk_weighted_coverage_sql
     coverage = cjk_weighted_coverage_sql(tsv_col, weights)
@@ -1018,7 +1030,8 @@ def _lexical_rank_sql(tsv_col: str, index: str, languages: List[str],
     if not others:
         return coverage
     safe = search_text.replace("'", "''")
-    return f"({_rank_expr(tsv_col, tsquery_expr(others, f"'{safe}'"), norm)} + {coverage})"
+    rank = _rank_expr(tsv_col, tsquery_expr(others, f"'{safe}'"), norm, equal_weights)
+    return f"({rank} + {coverage})"
 
 
 def _build_tsquery_expr(languages: List[str], safe_text: str) -> str:
@@ -1196,8 +1209,12 @@ def hybrid_search_sql(
     #
     # Only reachable since the parser became `websearch_to_tsquery`;
     # `plainto_tsquery` had no negation to ignore.
+    #
+    # FIELD WEIGHTS ARE IGNORED here (`equal_weights`, `fts_weights`): the
+    # fusion and the hybrid KG-type name bonus were tuned against an
+    # unweighted lexical arm, and full-text mode is where weighting applies.
     bm25 = (f"CASE WHEN f.tsv @@ {tsquery} THEN "
-            f"{_lexical_rank_sql('f.tsv', resolved_fts_index, languages, targs.search_text, tsquery, ctx)} "
+            f"{_lexical_rank_sql('f.tsv', resolved_fts_index, languages, targs.search_text, tsquery, ctx, equal_weights=True)} "
             f"ELSE 0 END")
     # 0 for a subject with no vector -- one whose vectorization is off
     # (`issues/285`) -- so it still scores, and is still found, through the

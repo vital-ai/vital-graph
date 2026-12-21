@@ -165,10 +165,23 @@ async def export_space_config(conn, space_id: str, *,
         "mapping_id, mapping_type, type_uri, index_name, enabled, "
         "source_type, separator, include_pred_name",
         "mapping_type, type_uri, index_name", absent)
+    # `weight` where the table has it (`fts_weights`), and in the document only
+    # when set, so an unweighted config exports exactly as it did before.
+    from .fts_weights import WEIGHT_COLUMN, has_column
+    try:
+        with_weight = await has_column(
+            conn, f"{space_prefix(space_id)}_search_mapping_property", WEIGHT_COLUMN)
+    except Exception as e:          # never fail an export over it (see `_rows`)
+        logger.debug("config_export: weight column check failed (%s)", e)
+        with_weight = False
     props = await _rows(
         conn, space_id, "search_mapping_property",
-        "mapping_id, property_uri, property_role, ordinal",
+        "mapping_id, property_uri, property_role, ordinal"
+        + (", weight" if with_weight else ""),
         "mapping_id, ordinal, property_uri", absent)
+    for p in props:
+        if p.get("weight") is None:
+            p.pop("weight", None)
     junction = await _rows(
         conn, space_id, "search_mapping_index",
         "mapping_id, index_type, index_name",
