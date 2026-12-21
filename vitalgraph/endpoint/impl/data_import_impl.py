@@ -271,7 +271,7 @@ def _classify_node(node, bnode_scope: Optional[str] = None
             # another, so identity would drift instead of round-tripping.
             if not is_skolem_label(label):
                 label = skolem_label(bnode_scope, label)
-        return label, "B", None, None, None
+        return label, "B", None, None
     else:
         # One of our own Skolem IRIs read back becomes the blank node it was,
         # rather than an ordinary IRI — the export round-trip.
