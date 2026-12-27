@@ -16,6 +16,8 @@ stops a rename, and these tests pin which names produce it.
 
 from __future__ import annotations
 
+import re
+
 import pytest
 
 from vitalgraph.db.sparql_sql.space_rename import _map_name
@@ -102,3 +104,45 @@ class TestExactMatches:
 
     def test_a_decorated_bare_id_maps(self):
         assert _map_name("idx_data", "data", "data_orig") == "idx_data_orig"
+
+
+class TestEveryNameTheSchemaCreatesMaps:
+    """`issues/378`: the mapping-key unique indexes (`uq_{space}_…`) were added
+    to the schema without their prefix being added here, so every space created
+    since refused to rename or re-key. The cases above are hand-picked; this
+    reads every name the schema's own DDL creates for a space, so a new naming
+    pattern fails here instead of in an operator's rename."""
+
+    _NAME = re.compile(
+        r"(?:CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?"
+        r"|CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?"
+        r"|CONSTRAINT\s+"
+        r"|CREATE\s+(?:OR\s+REPLACE\s+)?TRIGGER\s+"
+        r"|CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\s+)\"?(\w+)\"?",
+        re.IGNORECASE)
+
+    @staticmethod
+    def _ddl(space):
+        from vitalgraph.db.sparql_sql.sparql_sql_schema import SparqlSQLSchema
+        s = SparqlSQLSchema()
+        return (s.create_space_tables_sql(space)
+                + s.create_space_tables_sql(space, partition_quads=4)
+                + s.create_space_indexes_sql(space)
+                + s.create_vector_data_table_sql(space, "docs", 8)
+                + s.create_fts_data_table_sql(space, "notes", ["english"])
+                + s.fts_trigger_sql(space, "notes", ["english"], weighted=True))
+
+    def test_every_created_name_maps(self):
+        space = "data"
+        names = {m.group(1) for stmt in self._ddl(space)
+                 for m in self._NAME.finditer(stmt)}
+        assert any(n.startswith("uq_") for n in names), "the probe found no uq_ names"
+        assert len(names) > 50, names
+        unmapped = sorted(n for n in names if _map_name(n, space, "data_orig") is None)
+        assert not unmapped, unmapped
+
+    def test_the_mapping_key_indexes_map(self):
+        assert (_map_name("uq_data_search_mapping_key", "data", "data_orig")
+                == "uq_data_orig_search_mapping_key")
+        assert (_map_name("uq_data_fuzzy_mapping_key", "data", "data_orig")
+                == "uq_data_orig_fuzzy_mapping_key")

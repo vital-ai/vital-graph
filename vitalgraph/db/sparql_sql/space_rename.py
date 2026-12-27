@@ -65,7 +65,11 @@ logger = logging.getLogger(__name__)
 #: empty string last so `{space}_term_pkey` maps only after `idx_`/`trg_` fail.
 #: `ck_` is the term table's URI limit, `ck_{space}_term_uri_len` (`issues/283`);
 #: without it every space carrying that constraint refused to rename.
-_DECORATORS = ("idx_", "trg_", "ck_", "")
+#: `uq_` is the mapping-key unique indexes, `uq_{space}_{search|fuzzy}_mapping_key`
+#: (`4f92d74c`); without it every space created since refused to rename or
+#: re-key (`issues/378`). `test_space_rename_name_mapping` checks that every
+#: object the schema creates maps, so a new prefix cannot be missed again.
+_DECORATORS = ("idx_", "trg_", "ck_", "uq_", "")
 
 #: A space id must be a bare identifier: it is concatenated into object names
 #: unescaped, so anything else is an injection surface as well as a broken name.
