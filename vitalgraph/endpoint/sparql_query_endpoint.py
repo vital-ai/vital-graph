@@ -107,9 +107,16 @@ class SPARQLQueryEndpoint:
             # Execute SPARQL query using backend's native method
             import time
             start_time = time.time()
-            self.logger.info(f" ENDPOINT: About to execute SPARQL query with backend: {type(backend).__name__}")
+            self.logger.debug(f" ENDPOINT: About to execute SPARQL query with backend: {type(backend).__name__}")
+            from vitalgraph.utils.text_guard import bad_text_reason
+            bad = bad_text_reason(query)
+            if bad:
+                # A NUL broke the PostgreSQL wire protocol ("insufficient data
+                # left in message") instead of being refused (`issues/376` item 7).
+                return SPARQLQueryResponse(error=f"SPARQL query {bad}")
             result_dict = await backend.execute_sparql_query(space_id, query)
-            self.logger.info(f" ENDPOINT: Backend returned result: {result_dict}")
+            # Never log the result itself: it is user data, unbounded in size.
+            self.logger.debug(" ENDPOINT: Backend returned success=%s", result_dict.get("success"))
             
             query_time = time.time() - start_time
             # Server-side stage breakdown, forwarded verbatim from the
@@ -129,7 +136,7 @@ class SPARQLQueryEndpoint:
             
             # Extract bindings from result structure
             bindings = result_dict.get('results', {}).get('bindings', [])
-            self.logger.info(f" ENDPOINT: Extracted {len(bindings)} bindings")
+            self.logger.debug(f" ENDPOINT: Extracted {len(bindings)} bindings")
             
             # Dispatch on the parser-derived query form, never on the raw text.
             # A SPARQL query does not start with its form keyword - BASE, PREFIX

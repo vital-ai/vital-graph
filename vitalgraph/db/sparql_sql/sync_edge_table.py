@@ -241,6 +241,67 @@ async def reconcile_edge_types(conn, space_id: str, timeout: float | None = None
     return {"fixed": fixed, "marked": marked}
 
 
+def edge_rows_from_quads(quad_rows, subjects) -> List[tuple]:
+    """Edge rows for the edge objects among `subjects`, from the batch's quads.
+
+    `(edge_uuid, source_node_uuid, dest_node_uuid, context_uuid, edge_type_uuid)`,
+    one per (edge, graph) that has both a `hasEdgeSource` and a
+    `hasEdgeDestination` quad, sorted by the table's key.
+
+    EXACT ONLY FOR SUBJECTS NEW TO THE SPACE. `sync_edge_table_after_insert`
+    reads every stored quad of a subject. For a subject this write created (its
+    term did not exist before; see `bulk_load._insert_terms_unnest`), the stored
+    quads are exactly the batch's, so reading them back from `rdf_quad` (the
+    three-way self-join, 2.8 s on a production decision write) gives the same
+    rows. For any other subject, an earlier write may hold its source or
+    destination quad, so it must go through the SQL path.
+
+    A malformed edge with two sources, destinations or vitaltypes in one graph
+    gets the smallest of each. The SQL path's `DISTINCT ON` keeps an arbitrary
+    one; neither is more right.
+    """
+    src: dict = {}
+    dst: dict = {}
+    vt: dict = {}
+    for s, p, o, g in quad_rows:
+        if p == _EDGE_SRC_UUID:
+            d = src
+        elif p == _EDGE_DST_UUID:
+            d = dst
+        elif p == _VITALTYPE_UUID:
+            d = vt
+        else:
+            continue
+        if s not in subjects:
+            continue
+        k = (s, g)
+        cur = d.get(k)
+        if cur is None or o < cur:
+            d[k] = o
+    rows = [(s, so, dst[(s, g)], g, vt.get((s, g)))
+            for (s, g), so in src.items() if (s, g) in dst]
+    rows.sort(key=lambda r: (r[0], r[3]))
+    return rows
+
+
+async def insert_edge_rows(conn, space_id: str, rows: List[tuple]) -> int:
+    """Insert rows from `edge_rows_from_quads`, with the SQL path's conflict rule."""
+    if not rows:
+        return 0
+    t_edge = f"{space_prefix(space_id)}_edge"
+    inserted = 0
+    for i in range(0, len(rows), SYNC_CHUNK):
+        e, s, d, g, v = (list(c) for c in zip(*rows[i:i + SYNC_CHUNK]))
+        result = await conn.execute(f"""
+            INSERT INTO {t_edge} (edge_uuid, source_node_uuid, dest_node_uuid,
+                                  context_uuid, edge_type_uuid)
+            SELECT * FROM unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::uuid[])
+            {EDGE_TYPE_ON_CONFLICT.format(t_edge=t_edge)}
+        """, e, s, d, g, v)
+        inserted += int(result.split()[-1]) if result else 0
+    return inserted
+
+
 async def sync_edge_table_after_insert(
     conn,
     space_id: str,

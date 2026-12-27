@@ -34,6 +34,29 @@ def _capture(sparql: str) -> None:
         logger.warning("VG_SPARQL_CAPTURE: could not append to %s: %s", _CAPTURE_PATH, exc)
 
 
+
+def _raise_for_status(resp: "httpx.Response") -> None:
+    """`raise_for_status`, keeping the sidecar's own error code and message.
+
+    The sidecar answers a refusal with a JSON body (`{"error": {"code",
+    "message"}}`, e.g. 413 `INPUT_TOO_LARGE`). httpx's message carries only the
+    status line, so the reason was lost on the way to the caller
+    (`issues/376` item 12).
+    """
+    if resp.is_success:
+        return
+    detail = ""
+    try:
+        err = (resp.json() or {}).get("error") or {}
+        if isinstance(err, dict):
+            detail = " ".join(str(x) for x in (err.get("code"), err.get("message")) if x)
+    except Exception:
+        detail = (resp.text or "")[:200]
+    msg = f"Sidecar returned HTTP {resp.status_code}"
+    if detail:
+        msg += f": {detail}"
+    raise httpx.HTTPStatusError(msg, request=resp.request, response=resp)
+
 class SidecarClient:
     """
     Synchronous HTTP client for the Jena SPARQL compiler sidecar.
@@ -104,7 +127,7 @@ class SidecarClient:
         )
         elapsed_ms = (time.monotonic() - t0) * 1000
 
-        resp.raise_for_status()
+        _raise_for_status(resp)
         data = resp.json()
 
         logger.debug(
@@ -191,7 +214,7 @@ class AsyncSidecarClient:
         )
         elapsed_ms = (time.monotonic() - t0) * 1000
 
-        resp.raise_for_status()
+        _raise_for_status(resp)
         data = resp.json()
 
         logger.debug(

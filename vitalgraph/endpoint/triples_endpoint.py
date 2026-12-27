@@ -271,6 +271,19 @@ class TriplesEndpoint:
                     detail="Database-specific space implementation not available"
                 )
 
+            # Refuse text PostgreSQL cannot store as a domain outcome; it was an
+            # HTTP 500 (`issues/376` items 7-8).
+            from vitalgraph.utils.text_guard import bad_text_reason
+            for i, q in enumerate(quad_request.quads):
+                for field in ("s", "p", "o", "g"):
+                    bad = bad_text_reason(getattr(q, field))
+                    if bad:
+                        return TripleOperationResponse(
+                            status=OperationStatus.INVALID_REQUEST,
+                            message=f"Quad {i} field '{field}' {bad}",
+                            affected_count=0
+                        )
+
             # Convert Quad models directly to RDF quads — no GraphObject validation
             quads = self._quad_request_to_rdf_quads(quad_request, graph_id)
 
@@ -302,7 +315,7 @@ class TriplesEndpoint:
             self.logger.error(f"Error adding triples: {e}")
             raise HTTPException(
                 status_code=500,
-                detail=f"Error adding triples: {str(e)}"
+                detail=f"Error adding triples: {str(e) or type(e).__name__}"
             )
     
     async def _delete_triples(

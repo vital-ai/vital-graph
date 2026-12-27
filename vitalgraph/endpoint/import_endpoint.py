@@ -78,6 +78,27 @@ def _row_to_import_job(row: Dict[str, Any]) -> ImportJob:
     )
 
 
+
+def _staging_dir() -> str:
+    """Where uploaded import files are staged until their job runs."""
+    return os.path.join(tempfile.gettempdir(), "vitalgraph_imports")
+
+
+def _remove_staged_file(path: Optional[str]) -> None:
+    """Delete a staged upload, but only if it is inside the staging directory."""
+    if not path:
+        return
+    root = os.path.realpath(_staging_dir())
+    real = os.path.realpath(path)
+    if os.path.dirname(real) != root:
+        return
+    try:
+        os.remove(real)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning("Could not remove staged import file %s: %s", real, e)
+
 class ImportEndpoint:
     """Data Import endpoint handler backed by ImportExportJobManager."""
 
@@ -236,7 +257,11 @@ class ImportEndpoint:
         )
 
     async def _delete_import_job(self, job_id: str) -> ImportDeleteResponse:
+        row = await self.job_manager.get_job(job_id)
         deleted = await self.job_manager.delete_job(job_id)
+        if deleted and row:
+            # The staged upload used to outlive its job (`issues/376` item 17).
+            _remove_staged_file(row.get("file_s3_key"))
         if not deleted:
             return ImportDeleteResponse(
                 status=OperationStatus.NOT_FOUND,
@@ -271,9 +296,12 @@ class ImportEndpoint:
             )
 
         # Stage file to a temp directory
-        staging_dir = os.path.join(tempfile.gettempdir(), "vitalgraph_imports")
+        staging_dir = _staging_dir()
         os.makedirs(staging_dir, exist_ok=True)
-        filename = file.filename or "upload.nt"
+        # The client's filename is a NAME, never a path: joined as given, a
+        # filename containing `../` wrote outside the staging directory
+        # (`issues/376`).
+        filename = os.path.basename((file.filename or "").replace("\\", "/")) or "upload.nt"
         staged_path = os.path.join(staging_dir, f"{job_id}_{filename}")
 
         content = await file.read()

@@ -420,20 +420,82 @@ async def _frame_roots(conn, space_id: str, touched_uuids: List[uuid.UUID]):
     return [r["n"] for r in rows]
 
 
+def _climb_new_edges(seeds, new_edges) -> set:
+    """`_frame_roots`' climb, over the write's own new edge rows only."""
+    up: dict = {}
+    for _e, src, dst, _g, _vt in new_edges:
+        up.setdefault(dst, []).append(src)
+    reached = set(seeds)
+    frontier = set(seeds)
+    for _ in range(MAX_FRAME_DEPTH):
+        frontier = {s for n in frontier for s in up.get(n, ())} - reached
+        if not frontier:
+            break
+        reached |= frontier
+    return reached
+
+
+async def _new_subjects_delete_and_roots(conn, space_id: str, touched_uuids,
+                                         new_subjects, new_edges):
+    """The delete and the walk roots when every touched uuid is NEW TO THE SPACE.
+
+    Same rows as `sync_entity_slot_sort_before_delete` + `_frame_roots`, without
+    their probes. A new uuid had no term until this write, so no stored row of
+    this table, and no stored edge row, names it (`bulk_load._insert_terms_unnest`).
+    Hence:
+
+    * `_edge_dest_nodes(touched)` is the destinations of the write's own new
+      edges, the only edge rows whose `edge_uuid` is a touched uuid;
+    * of `_TOUCHED_FILTER`'s five arms only the two over those destinations can
+      match, and only for a destination that is NOT new (a new edge pointing at
+      an existing slot or frame). For a decision write every destination is
+      new, so the 1.1 s DELETE that deleted nothing is not run at all;
+    * the climb from the touched set runs over the new edges in Python. A node
+      it reaches that is not new may have stored edges above it, so the stored
+      climb (`_frame_roots`) runs from those nodes only. Roots are a superset by
+      design (see `_frame_roots`), so the union is safe.
+    """
+    t = f"{space_prefix(space_id)}_entity_slot_sort"
+    edge_dests = list(dict.fromkeys(e[2] for e in new_edges))
+    old_dests = [d for d in edge_dests if d not in new_subjects]
+    if old_dests:
+        await conn.execute(
+            f"DELETE FROM {t} WHERE slot_uuid = ANY($1::uuid[]) "
+            f"OR frame_uuid = ANY($1::uuid[])", old_dests)
+    reached = _climb_new_edges(set(touched_uuids) | set(edge_dests), new_edges)
+    old_reached = [n for n in reached if n not in new_subjects]
+    if old_reached:
+        reached |= set(await _frame_roots(conn, space_id, old_reached))
+    return list(reached)
+
+
 async def sync_entity_slot_sort_after_edge_insert(
     conn, space_id: str, touched_uuids: List[uuid.UUID],
+    new_subjects: Optional[set] = None,
+    new_edges: Optional[List[tuple]] = None,
 ) -> int:
     """After edge rows are inserted, derive the rows the write created.
 
     Deletes first, so a CHANGED value replaces its row rather than losing to
     ON CONFLICT DO NOTHING. Insert-only would make an update a silent no-op.
+
+    `new_subjects` / `new_edges`: the bulk write passes these only when EVERY
+    touched uuid is new to the space, with the edge rows it built from its own
+    quads (`sync_edge_table.edge_rows_from_quads`). The delete and the roots
+    then come from `_new_subjects_delete_and_roots` instead of probes.
     """
     if not touched_uuids:
         return 0
     t = f"{space_prefix(space_id)}_entity_slot_sort"
     t_edge = f"{space_prefix(space_id)}_edge"
 
-    await sync_entity_slot_sort_before_delete(conn, space_id, touched_uuids)
+    all_new = (new_subjects is not None and new_edges is not None
+               and all(u in new_subjects for u in touched_uuids))
+    if all_new:
+        roots = await _new_subjects_delete_and_roots(
+            conn, space_id, touched_uuids, new_subjects, new_edges)
+    else:
+        await sync_entity_slot_sort_before_delete(conn, space_id, touched_uuids)
 
     # Re-derive over exactly the reach the delete used. The two are written to
     # mirror each other on purpose: a re-derive narrower than its delete drops
@@ -455,7 +517,8 @@ async def sync_entity_slot_sort_after_edge_insert(
               SELECT dest_node_uuid FROM {t_edge} WHERE edge_uuid = ANY($8)))
     """
     args = await _type_args(space_id)
-    roots = await _frame_roots(conn, space_id, touched_uuids)
+    if not all_new:
+        roots = await _frame_roots(conn, space_id, touched_uuids)
     if not roots:
         # Nothing in the graph reaches the touched set, so the walk would
         # derive nothing. The delete above still stands, which is correct:

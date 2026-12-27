@@ -181,6 +181,9 @@ class SparqlSQLDbImpl(UserManagementMixin, DbImplInterface):
         # silently returns to the request pool in both cases — see
         # `pool.internal_pool_for`.
         self.internal_pool_disabled: bool = False
+        # Write-prefetch pool (write_prefetch.py), created on first use.
+        self._prefetch_pool: Optional[asyncpg.Pool] = None
+        self._prefetch_pool_lock = asyncio.Lock()
         self.connected = False
         self._signal_manager = None
 
@@ -462,12 +465,64 @@ class SparqlSQLDbImpl(UserManagementMixin, DbImplInterface):
                     internal.terminate()
                 self.internal_pool = None
 
+            prefetch = getattr(self, '_prefetch_pool', None)
+            if prefetch is not None:
+                try:
+                    await asyncio.wait_for(prefetch.close(), timeout=3.0)
+                except asyncio.TimeoutError:
+                    prefetch.terminate()
+                self._prefetch_pool = None
+
             self.connected = False
             return True
 
         except Exception as e:
             logger.error(f"Error closing sparql_sql pool: {e}")
             return False
+
+    async def write_prefetch_pool(self, size: int, timeout_s: float) -> Optional[asyncpg.Pool]:
+        """The small pool the write prefetch reads on (`write_prefetch.py`).
+
+        Its own pool, never the request pool: a prefetch burst must not hold a
+        connection a reader is waiting for, and readers must not starve it.
+        Created on first use with `min_size=0` and a short idle lifetime, so an
+        install that never prefetches holds no connections for it. Probes are
+        read-only; their statement and lock timeouts are the prefetch timeout,
+        so one stuck behind DDL gives up instead of waiting.
+        """
+        if self._prefetch_pool is not None:
+            return self._prefetch_pool
+        if not self.connected or size <= 0:
+            return None
+        async with self._prefetch_pool_lock:
+            if self._prefetch_pool is None:
+                from ..pool import create_pool, reset_then, set_sql
+                ms = str(int(timeout_s * 1000))
+                # Session SETs, not asyncpg `server_settings`: those are
+                # startup parameters, which PgBouncer refuses. `reset_then`
+                # re-applies them after each release's RESET ALL.
+                settings = "".join((
+                    set_sql("statement_timeout", ms), set_sql("lock_timeout", ms),
+                    set_sql("application_name", "vitalgraph-write-prefetch")))
+
+                async def _init(conn):
+                    await conn.execute(settings)
+                self._prefetch_pool = await create_pool(
+                    host=require(self.config, 'host'),
+                    port=require(self.config, 'port'),
+                    database=require(self.config, 'database'),
+                    user=require(self.config, 'username'),
+                    password=require(self.config, 'password'),
+                    min_size=0,
+                    max_size=size,
+                    max_inactive_connection_lifetime=60.0,
+                    command_timeout=timeout_s + 1.0,
+                    acquire_timeout=timeout_s,
+                    init=_init,
+                    reset=reset_then(lambda: settings),
+                )
+                logger.info("write prefetch pool created: max_size=%s", size)
+        return self._prefetch_pool
 
     async def is_connected(self) -> bool:
         """Check if the connection pool is alive."""

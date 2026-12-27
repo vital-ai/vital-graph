@@ -60,6 +60,51 @@ SAMPLE_ROWS = 200_000
 NUM = "num"
 DT = "dt"
 
+# A WRITE rebuilds the histograms itself only when it grows the space by at
+# least this fraction (`issues/377`). Below it the write leaves them alone:
+# `apply_freshness` scales them for growth at read time, and the maintenance
+# job's `_run_value_stats_refresh` rebuilds a space once a predicate drifts past
+# `VALUE_STATS_DRIFT_THRESHOLD` (also 0.50). So a write rebuilds exactly when it
+# alone would push the histograms past the drift maintenance repairs anyway.
+WRITE_REBUILD_MIN_GROWTH = 0.50
+
+
+async def quad_rows_estimate(conn, quad_table: str) -> Optional[int]:
+    """The quad table's row count from the catalog, or None if it has none.
+
+    A partitioned table's own `reltuples` is -1 (autovacuum never analyses the
+    parent), so its partitions are summed. None when nothing has been analysed
+    yet, which is a new table, and the caller treats it as small.
+    """
+    rows = await conn.fetch(
+        "SELECT c.reltuples FROM pg_class c "
+        "WHERE c.oid = to_regclass($1) AND c.relkind = 'r' "
+        "UNION ALL "
+        "SELECT c.reltuples FROM pg_inherits i "
+        "JOIN pg_class c ON c.oid = i.inhrelid "
+        "WHERE i.inhparent = to_regclass($1)", quad_table)
+    known = [r["reltuples"] for r in rows if r["reltuples"] is not None
+             and r["reltuples"] >= 0]
+    return int(sum(known)) if known else None
+
+
+def write_rebuilds_histograms(batch_quads: int, min_quads: int,
+                              quads_before: Optional[int]) -> bool:
+    """Whether a write of `batch_quads` should rebuild the histograms inline.
+
+    The rebuild scans the WHOLE space, inside the write's transaction, while the
+    write holds its entity lock. Gating on the batch alone (`>= min_quads`)
+    made every 10,000-quad decision write into a large production space pay a
+    10-103 s rebuild: 639 writes in a week, 597 of them over the client's 30 s
+    timeout, against 24 without the rebuild (`issues/377`). A batch is a bulk
+    load only relative to what is already there.
+    """
+    if batch_quads < min_quads:
+        return False
+    if not quads_before:
+        return True
+    return batch_quads >= WRITE_REBUILD_MIN_GROWTH * quads_before
+
 
 async def resync_value_stats(conn, space_id: str,
                              buckets: int = DEFAULT_BUCKETS) -> Dict[str, int]:

@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 import uuid
 
 logger = logging.getLogger(__name__)
@@ -52,18 +52,54 @@ _TERM_COLS = ("term_uuid", "term_text", "term_type", "lang", "datatype_id")
 _QUAD_COLS = ("subject_uuid", "predicate_uuid", "object_uuid", "context_uuid")
 
 
+async def _insert_terms_unnest(conn, t: Dict[str, str], term_args: List[Tuple],
+                               new_terms_out: Optional[Set[uuid.UUID]]) -> None:
+    """One ordered `INSERT … SELECT FROM unnest` for the terms.
+
+    With `new_terms_out`, the statement RETURNs the terms it actually inserted
+    and adds their uuids to the set. `ON CONFLICT DO NOTHING … RETURNING`
+    returns only inserted rows, so a uuid lands in the set exactly when this
+    write created the term. That is what tells the derived-table syncs a
+    subject is NEW TO THE SPACE (`uw_write_random_key_locality_plan.md` P1.1):
+    every writer stores a quad's terms before the quad, and terms are never
+    garbage-collected, so a uuid with no term row is referenced by no quad and
+    no edge row. A term another transaction inserted concurrently is waited
+    for and then counts as a conflict, so it is never reported new here.
+    """
+    u, text, ttype, lang, dt = (list(c) for c in zip(*term_args))
+    sql = (f"INSERT INTO {t['term']} ({', '.join(_TERM_COLS)}) "
+           f"SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], "
+           f"$4::text[], $5::bigint[]) "
+           f"ORDER BY 1 ON CONFLICT DO NOTHING")
+    if new_terms_out is None:
+        await conn.execute(sql, u, text, ttype, lang, dt)
+        return
+    rows = await conn.fetch(sql + " RETURNING term_uuid", u, text, ttype, lang, dt)
+    new_terms_out.update(r["term_uuid"] for r in rows)
+
+
 async def insert_terms_quads_executemany(
     conn,
     t: Dict[str, str],
     term_args: List[Tuple],
     quad_rows: List[Tuple],
+    new_terms_out: Optional[Set[uuid.UUID]] = None,
 ) -> int:
-    """Insert terms and quads via executemany (ON CONFLICT DO NOTHING)."""
-    await conn.executemany(
-        f"INSERT INTO {t['term']} ({', '.join(_TERM_COLS)}) "
-        f"VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-        term_args,
-    )
+    """Insert terms and quads via executemany (ON CONFLICT DO NOTHING).
+
+    With `new_terms_out`, the terms go in as one unnest statement instead, so
+    the write learns which terms it created (see `_insert_terms_unnest`);
+    executemany cannot return rows.
+    """
+    if new_terms_out is not None:
+        if term_args:
+            await _insert_terms_unnest(conn, t, term_args, new_terms_out)
+    else:
+        await conn.executemany(
+            f"INSERT INTO {t['term']} ({', '.join(_TERM_COLS)}) "
+            f"VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+            term_args,
+        )
     await conn.executemany(
         f"INSERT INTO {t['rdf_quad']} ({', '.join(_QUAD_COLS)}) "
         f"VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
@@ -77,6 +113,7 @@ async def insert_terms_quads_unnest(
     t: Dict[str, str],
     term_args: List[Tuple],
     quad_rows: List[Tuple],
+    new_terms_out: Optional[Set[uuid.UUID]] = None,
 ) -> int:
     """Insert terms and quads as one set-based statement per table.
 
@@ -91,13 +128,7 @@ async def insert_terms_quads_unnest(
     neighbouring leaves of the pkey and the other subject-leading indexes.
     """
     if term_args:
-        u, text, ttype, lang, dt = (list(c) for c in zip(*term_args))
-        await conn.execute(
-            f"INSERT INTO {t['term']} ({', '.join(_TERM_COLS)}) "
-            f"SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], "
-            f"$4::text[], $5::bigint[]) "
-            f"ORDER BY 1 ON CONFLICT DO NOTHING",
-            u, text, ttype, lang, dt)
+        await _insert_terms_unnest(conn, t, term_args, new_terms_out)
     if quad_rows:
         s, p, o, g = (list(c) for c in zip(*quad_rows))
         await conn.execute(

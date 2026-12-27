@@ -87,7 +87,9 @@ WRITE_PATHS = [
     # path that did not sync, and omitted from the first version of this matrix
     # — which is the failure this test exists to prevent, made by the test
     # itself. Any write path that reaches rdf_quad belongs here.
-    ("space_impl", "execute_sparql_update"),
+    # The body is `execute_sparql_update_detailed`, which returns
+    # `(ok, reason)`; `execute_sparql_update` is a wrapper (`issues/376`).
+    ("space_impl", "execute_sparql_update_detailed"),
 
     # Four DELETE-from-rdf_quad paths. These are the ones `issues/185`
     # demonstrated were invisible: removing their maintenance calls left the

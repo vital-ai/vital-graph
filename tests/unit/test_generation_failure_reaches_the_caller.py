@@ -58,12 +58,17 @@ class TestBothPathsCheckGenerationBeforeUsingIt:
             "sent two days into wrong hypotheses in issues/100")
 
     def test_the_update_path_refuses_rather_than_skipping(self):
-        src = _source_of("execute_sparql_update")
+        # The body lives in `execute_sparql_update_detailed`, which returns
+        # `(ok, reason)`; `execute_sparql_update` is a wrapper.
+        src = _source_of("execute_sparql_update_detailed")
         i = src.index("gen.ok")
         after = src[i:i + 400]
         assert "return False" in after, (
             "`if sql:` skipped a refused update and fell through to the success "
             "return — a write that never happened, reported as one")
+        assert "gen.error" in after, (
+            "the refusal's reason must reach the caller, not just the log "
+            "(issues/376 item 10)")
 
 
 class TestTheCompileCheckIsStillThere:

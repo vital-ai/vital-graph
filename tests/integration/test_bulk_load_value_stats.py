@@ -127,3 +127,43 @@ async def test_a_small_write_does_not_trigger_a_rebuild(space_impl, fresh_space)
         assert rows == 0, (
             "a 20-quad insert rebuilt the value histograms; the size gate is "
             "not holding and every small write now pays a full rebuild")
+
+
+async def test_a_large_write_into_a_much_larger_space_does_not_rebuild(
+        space_impl, fresh_space):
+    """`issues/377`: "bulk" is relative to the space.
+
+    Production paid a full-space rebuild on every ~10,000-quad write into a
+    large space, inside the write's transaction and under its entity lock.
+    Here a first load builds the histograms and the table is ANALYZEd so the
+    catalog knows its size. A second batch over the absolute gate but well
+    under the growth threshold must leave the histograms as they were.
+    """
+    from vitalgraph.db.sparql_sql.sync_value_stats import WRITE_REBUILD_MIN_GROWTH
+
+    sid = fresh_space
+    vstats = f"{space_prefix(sid)}_rdf_value_stats"
+    # 2 quads per entity: 40,000 quads, so 50% growth is 20,000.
+    first = _quads(int(REBUILD_MIN_QUADS / WRITE_REBUILD_MIN_GROWTH))
+    await space_impl.add_rdf_quads_batch_bulk(sid, first)
+
+    async with space_impl.get_db_connection() as conn:
+        await conn.execute(f"ANALYZE {space_prefix(sid)}_rdf_quad")
+        built = await conn.fetchval(f"SELECT count(*) FROM {vstats}")
+        assert built, "the first load did not build histograms"
+        # Mark the existing rows: a rebuild deletes and replaces them all.
+        await conn.execute(f"UPDATE {vstats} SET pred_rows = -7")
+
+    # 10,002 new quads: over the absolute gate, under 50% of 40,000.
+    second = [(URIRef(str(s).replace("urn:vs:entity:", "urn:vs:more:")), p, o, g)
+              for (s, p, o, g) in _quads(REBUILD_MIN_QUADS // 2 + 1)]
+    assert REBUILD_MIN_QUADS <= len(second) < WRITE_REBUILD_MIN_GROWTH * len(first)
+    await space_impl.add_rdf_quads_batch_bulk(sid, second)
+
+    async with space_impl.get_db_connection() as conn:
+        marked = await conn.fetchval(
+            f"SELECT count(*) FROM {vstats} WHERE pred_rows = -7")
+        total = await conn.fetchval(f"SELECT count(*) FROM {vstats}")
+    assert marked == total == built, (
+        f"a {len(second)}-quad write into a {len(first)}-quad space rebuilt "
+        "the value histograms; the growth gate is not holding")

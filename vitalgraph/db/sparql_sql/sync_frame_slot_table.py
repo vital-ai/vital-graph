@@ -255,7 +255,8 @@ async def _forced(conn, sql, *args):
 
 
 async def sync_frame_slot_after_edge_insert(conn, space_id: str,
-                                            touched_uuids: List[uuid.UUID]) -> int:
+                                            touched_uuids: List[uuid.UUID],
+                                            frames: Optional[List[uuid.UUID]] = None) -> int:
     """Re-derive `frame_slot` rows for every frame a write touched.
 
     A frame is affected if the write touched the frame, one of its slots, or the
@@ -268,8 +269,17 @@ async def sync_frame_slot_after_edge_insert(conn, space_id: str,
     `DO UPDATE`, not `DO NOTHING`. The frame-entity path pairs DO NOTHING with a
     delete-first call; if that delete is ever missed the stale row survives. An
     upsert cannot go stale that way and costs nothing when the row is unchanged.
+
+    `frames`, when given, is the caller's exact answer to "which frames own an
+    edge that starts at, ends at, or is a touched uuid", and replaces the
+    `_edge_owners` probe (2.1 s on a production decision write). The bulk write
+    passes it only when every touched subject is new to the space: no stored
+    edge can then name one, so the owners are the sources of the edge rows the
+    write itself just inserted.
     """
     if not touched_uuids:
+        return 0
+    if frames is not None and not frames:
         return 0
     if not await _table_present(conn, space_id):
         return 0
@@ -279,8 +289,16 @@ async def sync_frame_slot_after_edge_insert(conn, space_id: str,
 
     from .sync_edge_table import chunk_uuids
 
+    async def _frame_chunks():
+        if frames is not None:
+            for chunk in chunk_uuids(list(dict.fromkeys(frames))):
+                yield chunk
+            return
+        for chunk in chunk_uuids(touched_uuids):
+            yield await _edge_owners(conn, space_id, chunk)
+
     n = 0
-    for chunk in chunk_uuids(touched_uuids):
+    async for frames_chunk in _frame_chunks():
         # THE FRAMES FIRST, AS AN ARRAY (`issues/273`). This was
         # `emv.source_node_uuid IN (SELECT source_node_uuid FROM edge WHERE ...)`
         # inside the INSERT, and the planner hash-joined it against a SEQUENTIAL
@@ -289,8 +307,7 @@ async def sync_frame_slot_after_edge_insert(conn, space_id: str,
         # decision write, a cost tracking the space rather than the write. The
         # same set resolved by its own BitmapOr lookup and passed as `= ANY` is
         # an index probe per frame. Same rows: the subquery's result IS this set.
-        frames = await _edge_owners(conn, space_id, chunk)
-        if not frames:
+        if not frames_chunk:
             continue
         result = await _forced(conn, f"""
             INSERT INTO {t_fs} (frame_uuid, slot_uuid, role_uuid, entity_uuid,
@@ -312,7 +329,7 @@ async def sync_frame_slot_after_edge_insert(conn, space_id: str,
                SET role_uuid       = EXCLUDED.role_uuid,
                    entity_uuid     = EXCLUDED.entity_uuid,
                    frame_type_uuid = EXCLUDED.frame_type_uuid
-        """, _SLOT_TYPE_UUID, _SLOT_VALUE_UUID, _VITALTYPE_UUID, frames)
+        """, _SLOT_TYPE_UUID, _SLOT_VALUE_UUID, _VITALTYPE_UUID, frames_chunk)
         n += int(result.split()[-1]) if result else 0
     if n:
         logger.debug("sync_frame_slot_after_edge_insert(%s): %d row(s)", space_id, n)

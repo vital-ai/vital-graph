@@ -32,6 +32,7 @@ from .generator import invalidate_datatype_cache
 from . import db_provider
 from .uri_limit import check_uri
 from .space_names import space_id_for_prefix, space_prefix
+from ...utils.exception_detail import describe_exception
 
 logger = logging.getLogger(__name__)
 
@@ -719,6 +720,11 @@ class _SparqlSQLDbOpsAdapter:
             return 0
         return await self._impl.add_rdf_quads_batch_bulk(
             space_id, quads, connection=connection)
+
+    async def prefetch_write(self, space_id: str, quads: list):
+        """Warm the pages a write of `quads` will touch (`write_prefetch.py`).
+        Call it BEFORE opening the write's transaction or taking its locks."""
+        return await self._impl.prefetch_write(space_id, quads)
 
     async def remove_rdf_quads_batch_bulk(self, space_id: str, quads: list,
                                           connection=None) -> int:
@@ -1722,6 +1728,8 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
 
             async def _do(conn):
                 nonlocal inserted
+                from .write_activity import mark_large_write
+                await mark_large_write(conn, len(quads))     # plan P1.5
                 # ALL of the batch's terms first, in term_uuid order. Resolving
                 # them per quad inside the loop locked the term PK in quad
                 # order, which deadlocked two concurrent writers sharing terms
@@ -1781,6 +1789,7 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                 # re-add for a pruned predicate until the table drained to
                 # single digits. Stale and rebuilt on a clock beats drifting.
 
+            await self._prefetch_unless_done(space_id, quads)   # P1.3
             if connection:
                 # Caller owns the connection/transaction — don't open a nested one.
                 await _do(connection)
@@ -1804,6 +1813,27 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
             # discarded it, and the API reported success. The callers already
             # have `except Exception` blocks written for this.
             raise
+
+    async def prefetch_write(self, space_id: str, quads) -> Optional[dict]:
+        """Warm the index pages a write of `quads` will touch, in parallel.
+
+        Write-performance plan P1.3; see `write_prefetch.py`. Best effort and
+        read-only: it never raises and never changes a result. A caller that
+        opens its own transaction or takes an entity lock before writing calls
+        this FIRST, so the lock is held for a warm insert. The write entry
+        points that open their own transaction call it themselves.
+        """
+        from .write_prefetch import mark_prefetched, prefetch_quads
+        out = await prefetch_quads(self._db, space_id, quads)
+        mark_prefetched(space_id)
+        return out
+
+    async def _prefetch_unless_done(self, space_id: str, quads) -> None:
+        """The write path's own prefetch, skipped once if the caller ran one
+        before its transaction (`write_prefetch.consume_prefetched`)."""
+        from .write_prefetch import consume_prefetched, prefetch_quads
+        if not consume_prefetched(space_id):
+            await prefetch_quads(self._db, space_id, quads)
 
     async def add_rdf_quads_batch_bulk(self, space_id: str,
                                        quads: List[Tuple[Identifier, Identifier, Identifier, Identifier]],
@@ -1913,6 +1943,11 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
 
             async def _do_bulk(conn):
                 _wal0 = await _wal_insert_pos(conn)
+                # Tell the maintenance job a large write is in flight, until
+                # this transaction ends, so it holds its next full-space step
+                # back (`write_activity`; plan P1.5).
+                from .write_activity import mark_large_write
+                await mark_large_write(conn, len(quads))
                 # On the write's own connection and transaction (`issues/274`).
                 await self._ensure_graphs_registered(space_id, quads, connection=conn)
                 dt_map = await _resolve_all_datatypes(conn)
@@ -1959,6 +1994,13 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                         conn, space_id, {(r[3], r[0]) for r in quad_rows}):
                     use_rebuild = rebuild_indexes
                     quad_empty = term_empty = False
+                    # The terms this write CREATED, from the term insert's
+                    # RETURNING (incremental strategies only). A subject in it
+                    # is new to the space, which lets the derived-table syncs
+                    # below skip probes for rows that cannot exist
+                    # (`uw_write_random_key_locality_plan.md` P1.1). None:
+                    # unknown, every sync takes its full path.
+                    new_terms: Optional[set] = None
                     if use_rebuild is None:  # auto: only for a large load into an empty space
                         if len(quad_rows) >= REBUILD_MIN_QUADS:
                             quad_empty = not await conn.fetchval(
@@ -1979,44 +2021,65 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                             terms_direct=term_empty)
                         _strategy = "copy+rebuild"
                     elif len(term_args) + len(quad_rows) >= UNNEST_MIN_ROWS:
+                        new_terms = set()
                         await insert_terms_quads_unnest(
-                            conn, t, term_args, quad_rows)
+                            conn, t, term_args, quad_rows, new_terms_out=new_terms)
                         _strategy = "unnest"
                     else:
+                        new_terms = set()
                         await insert_terms_quads_executemany(
-                            conn, t, term_args, quad_rows)
+                            conn, t, term_args, quad_rows, new_terms_out=new_terms)
                         _strategy = "executemany"
                 _t3 = _time.monotonic()
                 _t4 = _t3  # term/quad insert is one fused strategy call
                 _wal1 = await _wal_insert_pos(conn)
 
                 # Sync edge table with newly inserted subjects
-                from .sync_edge_table import sync_edge_table_after_insert
+                from .sync_edge_table import (
+                    edge_rows_from_quads, insert_edge_rows,
+                    sync_edge_table_after_insert)
                 unique_subjects = list({row[0] for row in quad_rows})
-                edge_inserted = await sync_edge_table_after_insert(
-                    conn, space_id, unique_subjects)
+                # SUBJECTS NEW TO THE SPACE: this write created their term, so
+                # no stored quad, edge row or derived row names them (see
+                # `bulk_load._insert_terms_unnest`). Their edge rows come from
+                # the batch itself, and the syncs skip what can only find rows
+                # of existing subjects. The rest take the full path. Never
+                # inferred from the caller ("the entity had no members"): a
+                # client may point an edge at an object before writing it, or
+                # reuse an object's URI under another entity or graph.
+                new_subjects = ({u for u in unique_subjects if u in new_terms}
+                                if new_terms else set())
+                all_new = bool(unique_subjects) and len(new_subjects) == len(unique_subjects)
+                new_edges = (edge_rows_from_quads(quad_rows, new_subjects)
+                             if new_subjects else [])
+                edge_inserted = await insert_edge_rows(conn, space_id, new_edges)
+                edge_inserted += await sync_edge_table_after_insert(
+                    conn, space_id,
+                    [u for u in unique_subjects if u not in new_subjects])
                 _t5 = _time.monotonic()
 
                 # Sync frame_entity table (depends on edge table)
                 from .sync_frame_slot_table import sync_frame_slot_after_edge_insert
-                fe_inserted = 0
-                await sync_frame_slot_after_edge_insert(
-                    conn, space_id, unique_subjects)
+                fe_inserted = await sync_frame_slot_after_edge_insert(
+                    conn, space_id, unique_subjects,
+                    frames=[e[1] for e in new_edges] if all_new else None)
                 _t5b = _time.monotonic()
 
                 # Sync entity_slot_sort (also depends on the edge table)
                 from .sync_entity_slot_sort import sync_entity_slot_sort_after_edge_insert
                 await sync_entity_slot_sort_after_edge_insert(
-                    conn, space_id, unique_subjects)
+                    conn, space_id, unique_subjects,
+                    new_subjects=new_subjects if all_new else None,
+                    new_edges=new_edges if all_new else None)
                 _t5c = _time.monotonic()
 
                 from .sync_entity_prop_sort import sync_entity_prop_sort_after_change
                 from .sync_frame_prop_sort import sync_frame_prop_sort_after_change
                 await sync_entity_prop_sort_after_change(
-                    conn, space_id, unique_subjects)
+                    conn, space_id, unique_subjects, new_subjects=new_subjects)
                 _t5d = _time.monotonic()
                 await sync_frame_prop_sort_after_change(
-                    conn, space_id, unique_subjects)
+                    conn, space_id, unique_subjects, new_subjects=new_subjects)
                 _t5e = _time.monotonic()
 
                 # Sync stats tables
@@ -2047,8 +2110,45 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                 #   * a BULK batch rebuilds, so the histograms are accurate;
                 #   * smaller writes leave them alone, and `apply_freshness`
                 #     scales for the growth or withdraws on a shape change, so
-                #     they stay SAFE until the next bulk load or resync.
+                #     they stay SAFE until the next bulk load, resync, or the
+                #     maintenance job's drift rebuild.
+                #
+                # "Bulk" is RELATIVE to the space (`issues/377`). The rebuild
+                # scans the whole space, inside this transaction and under the
+                # caller's entity lock; gated on batch size alone, every
+                # ~10,000-quad write into a large space paid 10-103 s for it.
+                from .sync_value_stats import (
+                    WRITE_REBUILD_MIN_GROWTH, quad_rows_estimate,
+                    write_rebuilds_histograms)
+                _rebuild_hist = False
                 if len(quad_rows) >= REBUILD_MIN_QUADS:
+                    _before = 0 if quad_empty else None
+                    if not quad_empty:
+                        try:
+                            # A savepoint: a failed probe must not abort the
+                            # write's transaction. A failed probe skips the
+                            # rebuild (maintenance covers it); a table never
+                            # analysed (None) is new, so it rebuilds.
+                            async with conn.transaction():
+                                _before = await quad_rows_estimate(
+                                    conn, t['rdf_quad'])
+                            _rebuild_hist = write_rebuilds_histograms(
+                                len(quad_rows), REBUILD_MIN_QUADS, _before)
+                        except Exception as exc:
+                            logger.warning(
+                                "value histogram rebuild skipped for %s: quad "
+                                "estimate failed: %s", space_id,
+                                describe_exception(exc))
+                    else:
+                        _rebuild_hist = True
+                    if not _rebuild_hist:
+                        logger.info(
+                            "bulk insert: %d quads into ~%s, under %.0f%% "
+                            "growth; value histograms left to freshness "
+                            "scaling and the maintenance rebuild",
+                            len(quad_rows), _before,
+                            WRITE_REBUILD_MIN_GROWTH * 100)
+                if _rebuild_hist:
                     try:
                         from .sync_value_stats import resync_value_stats
                         _vs = await resync_value_stats(conn, space_id)
@@ -2064,8 +2164,12 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                         # A missing histogram degrades an estimate to an exact
                         # count. It must never fail the load that produced the
                         # data.
+                        # The exception, not just its text: a client-side
+                        # `command_timeout` is a TimeoutError whose message is
+                        # empty, and 51 of these logged nothing at all.
                         logger.warning("value histogram rebuild skipped for "
-                                       "%s: %s", space_id, exc)
+                                       "%s: %s", space_id,
+                                       describe_exception(exc))
                 _t6 = _time.monotonic()
                 _wal2 = await _wal_insert_pos(conn)
 
@@ -2078,11 +2182,13 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                 logger.info(
                     "⏱️  BULK insert: dt_resolve=%.3fs  classify=%.3fs  "
                     "tq_insert=%.3fs [%s] (%d terms + %d quads)  "
+                    "new_subjects=%d/%d  "
                     "edge_sync=%.3fs (%d)  fe_sync=%.3fs (%d)  "
                     "slot_sort_sync=%.3fs  eprop_sync=%.3fs  fprop_sync=%.3fs  "
                     "histograms=%.3fs  wal=%s/%s MB (insert/total)  total=%.3fs",
                     _t1 - _t0, _t2 - _t1, _t3 - _t2, _strategy,
                     len(term_args), len(quad_rows),
+                    len(new_subjects), len(unique_subjects),
                     _t5 - _t4, edge_inserted,
                     _t5b - _t5, fe_inserted,
                     _t5c - _t5b, _t5d - _t5c, _t5e - _t5d, _t6 - _t5e,
@@ -2090,6 +2196,10 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                 )
                 return len(quad_rows)
 
+            # Prefetch first (P1.3), unless the caller already did, before
+            # its own transaction and locks. Under a caller's transaction it
+            # still pays: parallel reads now beat serial cold reads in the insert.
+            await self._prefetch_unless_done(space_id, quads)
             if connection:
                 # The caller owns this transaction, so it owns the retry too.
                 count = await _do_bulk(connection)
@@ -2463,6 +2573,8 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                     datatype_uris.add(str(_o.datatype))
 
             async def _do_bulk(conn):
+                from .write_activity import mark_large_write
+                await mark_large_write(conn, len(quads))     # plan P1.5
                 # Resolve datatypes
                 dt_map: dict = {}
                 for uri in datatype_uris:
@@ -3200,7 +3312,19 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
 
     async def execute_sparql_update(self, space_id: str, update: str,
                                      **kwargs) -> bool:
-        """Execute a SPARQL update via the V2 pipeline."""
+        """Execute a SPARQL update via the V2 pipeline. True on success."""
+        ok, _reason = await self.execute_sparql_update_detailed(
+            space_id, update, **kwargs)
+        return ok
+
+    async def execute_sparql_update_detailed(self, space_id: str, update: str,
+                                             **kwargs) -> Tuple[bool, Optional[str]]:
+        """Execute a SPARQL update; return `(ok, reason)`.
+
+        `reason` says why a failed update failed, so the endpoints can report
+        it instead of "Update operation returned false" (`issues/376` item 10).
+        It is None on success.
+        """
         try:
             from ..jena_sparql.jena_ast_mapper import map_compile_response
             from .generator import generate_sql
@@ -3211,7 +3335,7 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
             cr = map_compile_response(raw)
             if not cr.ok:
                 logger.error("SPARQL update compile error: %s", cr.error)
-                return False
+                return False, f"SPARQL update compile error: {cr.error}"
 
             # A caller may supply the connection so this write joins their unit
             # of work (`issues/175` class 2). The three transactions below then
@@ -3225,7 +3349,7 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                     # and fell through to the success return — a write that
                     # never happened, reported as one (issues/105).
                     logger.error("SPARQL update generation failed: %s", gen.error)
-                    return False
+                    return False, f"SPARQL update not supported: {gen.error}"
                 sql = gen.sql
                 if sql:
                     # SERIALISE AGAINST ENTITY AND FRAME WRITES FIRST
@@ -3486,7 +3610,7 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                         # anything (issues/079). MaintenanceJob owns it now, on
                         # a connection that is not answering a user.
                     except Exception as ee:
-                        logger.debug("edge sync after SPARQL UPDATE failed (non-critical): %s", ee)
+                        logger.warning("edge sync after SPARQL UPDATE failed (the update is committed; the edge table may lag until the maintenance sweep): %s", ee)
 
             # Invalidate entity graph cache entries affected by this update
             try:
@@ -3511,7 +3635,7 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                         "Entity+count cache: invalidated %d entries after SPARQL UPDATE",
                         len(targets))
             except Exception as ce:
-                logger.debug("Entity graph cache invalidation after SPARQL UPDATE failed (non-critical): %s", ce)
+                logger.warning("Entity graph cache invalidation after SPARQL UPDATE failed (the update is committed; cached entity reads may be stale): %s", ce)
 
             # Detect KGDocument content changes → enqueue re-segmentation
             try:
@@ -3532,14 +3656,16 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                         "Segmentation hook: detected %d document(s) after SPARQL UPDATE",
                         len(seg_targets))
             except Exception as se:
-                logger.debug("Segmentation hook after SPARQL UPDATE failed (non-critical): %s", se)
+                logger.warning("Segmentation hook after SPARQL UPDATE failed (the update is committed; changed documents were not queued for re-segmentation): %s", se)
 
-            return True
+            return True, None
 
         except Exception as e:
             logger.error("execute_sparql_update(%s) failed: %s", space_id, e,
                          exc_info=True)
-            return False
+            # A bare TimeoutError has no text; name the type so the caller
+            # never gets an empty reason (`issues/376` item 9).
+            return False, f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
 
     # ==================================================================
     # Utility

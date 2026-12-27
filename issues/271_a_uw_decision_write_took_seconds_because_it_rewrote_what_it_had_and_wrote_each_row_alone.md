@@ -132,6 +132,9 @@ reporting the index missing while the schema still built it.
     now quad_pred, quad_ctx and quad_sp (27 indexes on 9 spaces).
   * `pg_prewarm` is already installed on production (2026-10-16, master role;
     `vitalgraph_user` has EXECUTE). Set `VG_PREWARM_SPACES=prod_uw`.
+* **2026-12-23:** at 10k quads into a 92M-quad space a write is ~19 s; measured cause
+  (random uuid5 term keys, ~20k random index pages a write) and options in
+  `planning/planning_performance/uw_write_random_key_locality_plan.md`.
 * **Still above 1 s under load** (1.6-4.4 s server-side with churn). What is left
   of a new write is index maintenance and WAL; the levers that remain are in
   `planning/planning_performance/uw_write_under_1s_plan.md`: checkpoint

@@ -40,6 +40,9 @@ from typing import Any, Dict, List, Optional, Tuple
 import asyncpg
 from ..db.connection_config import require
 from vitalgraph.db.sparql_sql.space_names import space_id_for_prefix, space_prefix
+# The default graph's context is never registered (`graph_registry`'s one
+# carve-out), so the registration watch must not report it as unlisted.
+from vitalgraph.db.sparql_sql.default_graph import DEFAULT_GRAPH_URI
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +175,25 @@ MAINTENANCE_STATEMENT_TIMEOUT_MS = int(
 MAINTENANCE_LOCK_TIMEOUT_MS = int(
     os.environ.get("VG_MAINTENANCE_LOCK_TIMEOUT_MS", 60 * 1000))
 
+# Parallel workers for the maintenance connections' queries. Unset: the
+# database's own `max_parallel_workers_per_gather`, unchanged. A full-space
+# recompute was seen running as 3 sessions at once on production, which reads
+# that much faster and evicts that much more of a concurrent write's index
+# pages. 0 makes each maintenance query a single reader: gentler, but longer,
+# so check the longest step still fits MAINTENANCE_STATEMENT_TIMEOUT_MS first
+# (write-performance plan P1.5).
+_MPW = os.environ.get("VG_MAINTENANCE_MAX_PARALLEL_WORKERS", "").strip()
+MAINTENANCE_MAX_PARALLEL_WORKERS: Optional[int] = int(_MPW) if _MPW else None
+
+# Yield to large writes (`db/sparql_sql/write_activity.py`, plan P1.5). Before
+# each step, and before each space of the full-space steps, the job waits while
+# any large write is in flight, polling every YIELD_POLL_S, for at most
+# YIELD_MAX_WAIT_S per wait. Bounded so a steady stream of writes cannot starve
+# maintenance; 0 turns yielding off. A statement already running is not
+# paused: this only holds the NEXT step back.
+YIELD_MAX_WAIT_S = float(os.environ.get("VG_MAINTENANCE_YIELD_MAX_S", "120"))
+YIELD_POLL_S = float(os.environ.get("VG_MAINTENANCE_YIELD_POLL_S", "1"))
+
 
 def connect_maintenance_sync(cfg: Dict[str, Any]):
     """A psycopg autocommit connection carrying the maintenance fences.
@@ -197,6 +219,9 @@ def connect_maintenance_sync(cfg: Dict[str, Any]):
     try:
         conn.execute(f"SET statement_timeout = {MAINTENANCE_STATEMENT_TIMEOUT_MS}")
         conn.execute(f"SET lock_timeout = {MAINTENANCE_LOCK_TIMEOUT_MS}")
+        if MAINTENANCE_MAX_PARALLEL_WORKERS is not None:
+            conn.execute("SET max_parallel_workers_per_gather = "
+                         f"{int(MAINTENANCE_MAX_PARALLEL_WORKERS)}")
     except BaseException:
         conn.close()
         raise
@@ -241,16 +266,25 @@ async def maintenance_timeouts(conn):
     """
     prev_stmt = await conn.fetchval("SHOW statement_timeout")
     prev_lock = await conn.fetchval("SHOW lock_timeout")
+    prev_par = None
+    if MAINTENANCE_MAX_PARALLEL_WORKERS is not None:
+        prev_par = await conn.fetchval("SHOW max_parallel_workers_per_gather")
     await conn.execute(
         f"SET statement_timeout = {MAINTENANCE_STATEMENT_TIMEOUT_MS}")
     await conn.execute(
         f"SET lock_timeout = {MAINTENANCE_LOCK_TIMEOUT_MS}")
+    if prev_par is not None:
+        await conn.execute("SET max_parallel_workers_per_gather = "
+                           f"{int(MAINTENANCE_MAX_PARALLEL_WORKERS)}")
     try:
         yield conn
     finally:
         try:
             await conn.execute(f"SET statement_timeout = '{prev_stmt}'")
             await conn.execute(f"SET lock_timeout = '{prev_lock}'")
+            if prev_par is not None:
+                await conn.execute(
+                    f"SET max_parallel_workers_per_gather = '{prev_par}'")
         except Exception:  # pragma: no cover - abort path
             logger.debug("could not restore timeouts to %s / %s",
                          prev_stmt, prev_lock)
@@ -990,19 +1024,67 @@ class MaintenanceJob:
             )
         return summary
 
-    @staticmethod
-    async def _timed(timings: Dict[str, float], name: str, coro):
+    async def _timed(self, timings: Dict[str, float], name: str, coro):
         """Await *coro*, adding its wall time to ``timings[name]``.
 
         In a ``finally`` so a step that raises is still counted: the cycle's one
         ``except`` then reports the steps that ran, including the one that
         failed, which is the step an operator needs the time of.
+
+        Waits for in-flight large writes first (`_yield_to_writes`). That wait
+        is counted under ``yield_to_writes``, not the step's own time.
         """
+        waited = await self._yield_to_writes(name)
+        if waited:
+            timings["yield_to_writes"] = timings.get("yield_to_writes", 0.0) + waited
         t = _step_clock()
         try:
             return await coro
         finally:
             timings[name] = timings.get(name, 0.0) + (_step_clock() - t)
+
+    async def _yield_to_writes(self, before: str) -> float:
+        """Wait while a large write is in flight. Returns the seconds waited.
+
+        Write-performance plan P1.5. A large write's cost is cold index pages,
+        and a full-space maintenance scan running beside it evicts more of
+        them. The write announces itself with a shared advisory lock for the
+        length of its transaction (`write_activity`); this counts the holders
+        and polls until there are none, for at most `YIELD_MAX_WAIT_S`.
+
+        Best effort, never raises: if the count itself fails, the step runs as
+        it would have. A step that is already running is not paused.
+        """
+        if YIELD_MAX_WAIT_S <= 0:
+            return 0.0
+        from ..db.sparql_sql.write_activity import large_writes_in_flight
+        t0 = time.monotonic()
+
+        async def count() -> int:
+            # A connection per poll, so a long wait holds none.
+            async with self._pool.acquire() as conn:
+                return await large_writes_in_flight(conn)
+        try:
+            n = await count()
+            if not n:
+                return 0.0
+            first = n
+            while n and time.monotonic() - t0 < YIELD_MAX_WAIT_S:
+                await asyncio.sleep(YIELD_POLL_S)
+                n = await count()
+        except Exception as exc:
+            logger.debug("MaintenanceJob: write-activity check failed before %s: %s",
+                         before, exc)
+            return 0.0
+        waited = time.monotonic() - t0
+        if n:
+            logger.info(
+                "MaintenanceJob: %d large write(s) still in flight after %.0fs; "
+                "running %s anyway (VG_MAINTENANCE_YIELD_MAX_S)", n, waited, before)
+        else:
+            logger.info("MaintenanceJob: waited %.1fs for %d large write(s) "
+                        "before %s", waited, first, before)
+        return waited
 
     # ------------------------------------------------------------------
     # On-demand triggers (bypass freshness checks)
@@ -1765,6 +1847,7 @@ class MaintenanceJob:
         for space_id in space_ids:
             if not should_run_watch("graph_registration", space_id):
                 continue
+            await self._yield_to_writes(f"graph_registration_check({space_id})")
             try:
                 async with self._pool.acquire() as conn:
                     rows = await conn.fetch(
@@ -1773,11 +1856,12 @@ class MaintenanceJob:
                         FROM (SELECT DISTINCT context_uuid
                               FROM {space_prefix(space_id)}_rdf_quad) c
                         JOIN {space_prefix(space_id)}_term t ON t.term_uuid = c.context_uuid
-                        WHERE NOT EXISTS (
+                        WHERE t.term_text <> $2
+                          AND NOT EXISTS (
                             SELECT 1 FROM graph g
                             WHERE g.space_id = $1 AND g.graph_uri = t.term_text)
                         LIMIT 20
-                        """, space_id)
+                        """, space_id, DEFAULT_GRAPH_URI)
                 if not rows:
                     continue
                 unlisted = [r["term_text"] for r in rows]
@@ -2182,6 +2266,10 @@ class MaintenanceJob:
                     len(due) - i, ", ".join(due[i:][:5]),
                     STATS_RECOMPUTE_CYCLE_BUDGET_S, len(done))
                 break
+            # Each space's recompute is a full scan: let in-flight large writes
+            # finish first (plan P1.5). Not for an operator-forced run.
+            if not force:
+                await self._yield_to_writes(f"stats_recompute({space_id})")
             try:
                 async with self._pool.acquire() as conn:
                     async with maintenance_timeouts(conn):

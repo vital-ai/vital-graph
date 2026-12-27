@@ -297,6 +297,7 @@ async def _table_present(conn, space_id: str, table: str) -> bool:
 async def sync_frame_prop_sort_after_change(
     conn, space_id: str, subject_uuids: List[uuid.UUID],
     context_uuid: Optional[uuid.UUID] = None,
+    new_subjects: Optional[set] = None,
 ) -> int:
     """Drop and re-derive for touched frames. Runs AFTER the quads move.
 
@@ -315,13 +316,19 @@ async def sync_frame_prop_sort_after_change(
     t = f"{space_prefix(space_id)}_frame_prop_sort"
     if not await _table_present(conn, space_id, t):
         return 0
-    if context_uuid:
+    # A subject NEW TO THE SPACE (its term was created by this write, see
+    # `bulk_load._insert_terms_unnest`) has no row to delete: each row is keyed
+    # on its subject, and a uuid without a term was the subject of no quad.
+    # Skipping it saves one cold index probe per new subject.
+    doomed = (subject_uuids if not new_subjects
+              else [u for u in subject_uuids if u not in new_subjects])
+    if doomed and context_uuid:
         await conn.execute(
             f"DELETE FROM {t} WHERE frame_uuid = ANY($1) AND context_uuid = $2",
-            subject_uuids, context_uuid)
-    else:
+            doomed, context_uuid)
+    elif doomed:
         await conn.execute(
-            f"DELETE FROM {t} WHERE frame_uuid = ANY($1)", subject_uuids)
+            f"DELETE FROM {t} WHERE frame_uuid = ANY($1)", doomed)
     sel = _select_rows(space_id, "q.subject_uuid = ANY($9)", seed_param="$9")
     result = await conn.execute(
         f"INSERT INTO {t} ({_INSERT_COLS}) {sel} {_ON_CONFLICT}",

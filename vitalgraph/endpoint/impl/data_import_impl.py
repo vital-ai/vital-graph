@@ -12,6 +12,7 @@ Both strategies share term UUID generation and pyoxigraph N-Triples parsing.
 
 from __future__ import annotations
 
+from vitalgraph.utils.text_guard import check_text
 import asyncio
 import logging
 import os
@@ -195,7 +196,7 @@ def _scan_datatype_uris_raw(file_path: str) -> set:
     return out
 
 
-def _classify_node(node, bnode_scope: Optional[str] = None
+def _classify_node_unchecked(node, bnode_scope: Optional[str] = None
                    ) -> Tuple[str, str, Optional[str], Optional[str]]:
     """Classify a pyoxigraph triple node into (value, term_type, lang, datatype).
 
@@ -282,6 +283,24 @@ def _classify_node(node, bnode_scope: Optional[str] = None
         return node.value, "U", None, None
 
 
+def _classify_node(node, bnode_scope: Optional[str] = None):
+    """`_classify_node_unchecked`, refusing text PostgreSQL cannot store.
+
+    A NUL or lone surrogate failed the import late, with PostgreSQL's raw
+    encoding error and no term named (`issues/376` item 7).
+    """
+    out = _classify_node_unchecked(node, bnode_scope)
+    check_text(out[0], "Import term")
+    return out
+
+
+def _parse_nquads_term_typed(term_str: str, bnode_scope: Optional[str] = None):
+    """`_parse_nquads_term_typed_unchecked`, refusing text PostgreSQL cannot store."""
+    out = _parse_nquads_term_typed_unchecked(term_str, bnode_scope)
+    check_text(out[0], "Import term")
+    return out
+
+
 def _bnode_scope_for(graph_uri: str, file_path: str) -> str:
     """The document scope a blank-node label is interpreted in.
 
@@ -311,7 +330,7 @@ def _parse_nquads_term_for_import(
     return text, ttype, lang
 
 
-def _parse_nquads_term_typed(
+def _parse_nquads_term_typed_unchecked(
         term_str: str,
         bnode_scope: Optional[str] = None
 ) -> Tuple[str, str, Optional[str], Optional[str]]:

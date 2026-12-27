@@ -784,8 +784,10 @@ def map_update_op(u: Dict[str, Any]) -> UpdateOp:
         )
 
     else:
-        logger.warning("Unknown update type: %s", utype)
-        return UpdateClear(target="UNKNOWN")
+        # Refuse rather than guess. This used to return
+        # `UpdateClear(target="UNKNOWN")`, which ran as a CLEAR of a graph
+        # named "UNKNOWN" and reported success for an operation never done.
+        raise ValueError(f"Unsupported SPARQL update operation: {utype}")
 
 
 def _extract_graph_target(target) -> tuple:

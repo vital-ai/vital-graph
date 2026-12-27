@@ -943,7 +943,7 @@ class WriteDeadlineExceeded(Exception):
 # Phases of one write, in the order they complete. Printing them in a fixed order
 # with a placeholder for the ones that never happened is the point: on the
 # failures this exists for, the TAIL IS MISSING and where it stops is the answer.
-_WRITE_PHASES = ("acquire", "begin", "lock", "presync", "insert", "commit")
+_WRITE_PHASES = ("prefetch", "acquire", "begin", "lock", "presync", "insert", "commit")
 
 
 def _phase_breakdown(started: float, marks: Dict[str, float]) -> str:
@@ -1066,6 +1066,20 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
         self.retriever = GraphObjectRetriever(backend_impl)
         # PostgreSQL config for thread-offloaded ANALYZE (avoids event loop stalls)
         self._pg_config = getattr(backend_impl, 'postgresql_config', None)
+
+    async def _prefetch_write(self, space_id: str, quads) -> None:
+        """The early write prefetch (plan P1.3), before the transaction and lock.
+
+        Best effort: a backend without it, or a prefetch that fails, leaves the
+        write exactly as it would have been.
+        """
+        fn = getattr(self.backend, "prefetch_write", None)
+        if fn is None:
+            return
+        try:
+            await fn(space_id, quads)
+        except Exception as exc:
+            self.logger.info("write prefetch skipped for %s: %s", space_id, exc)
 
     # ------------------------------------------------------------------
     # store_objects
@@ -1734,6 +1748,8 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
                     await self.backend.add_rdf_quads_batch_bulk(
                         space_id, insert_quads, connection=conn, stats_sink=sink)
 
+            if insert_quads:   # before the transaction (P1.3); see prefetch_write
+                await self._prefetch_write(space_id, insert_quads)
             from vitalgraph.db.sparql_sql.deadlock_retry import with_deadlock_retry
             await with_deadlock_retry(
                 self.backend.db_impl.connection_pool, _do_update,
@@ -1822,6 +1838,10 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
                 # missed stamp here only makes that subject compare as changed.
                 self.logger.warning("upsert: server-property stamping skipped: %s", exc)
 
+            # PREFETCH BEFORE THE LOCK (write-performance plan P1.3): warm the
+            # index pages this write will touch while nothing is held, so the
+            # entity lock covers a warm insert. Best effort, never raises.
+            await self._prefetch_write(space_id, quads)
             async with _write_conn(self.backend.db_impl.connection_pool, conn) as conn:
                 async with conn.transaction():
                     # Sorted inside `lock_entities`, so a multi-entity upsert
@@ -1971,6 +1991,10 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
             quads = await asyncio.to_thread(_build_quads)
             existing: List[str] = []
             inserted = 0
+            # PREFETCH BEFORE THE LOCK (write-performance plan P1.3): warm the
+            # index pages this write will touch while nothing is held, so the
+            # entity lock covers a warm insert. Best effort, never raises.
+            await self._prefetch_write(space_id, quads)
             async with _write_conn(self.backend.db_impl.connection_pool, conn) as conn:
                 async with conn.transaction():
                     _p0 = _time.monotonic()
@@ -2033,6 +2057,11 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
             p_uuid = _generate_term_uuid(HAS_KG_GRAPH_URI, 'U')
             entity_uuid = _generate_term_uuid(entity_uri, 'U')
 
+            # PREFETCH BEFORE THE LOCK (write-performance plan P1.3): warm the
+            # index pages this write will touch while nothing is held, so the
+            # entity lock covers a warm insert. Best effort, never raises.
+            if insert_quads:
+                await self._prefetch_write(space_id, insert_quads)
             async with _write_conn(self.backend.db_impl.connection_pool, conn) as conn:
                 async with conn.transaction():
                     # Step 0: SERIALIZE ON THE ENTITY (`issues/173`).
@@ -2170,6 +2199,11 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
             g_uuid = _generate_term_uuid(graph_id, 'U')
             entity_uuid = _generate_term_uuid(entity_uri, 'U')
 
+            # PREFETCH BEFORE THE LOCK (write-performance plan P1.3): warm the
+            # index pages this write will touch while nothing is held, so the
+            # entity lock covers a warm insert. Best effort, never raises.
+            if insert_quads:
+                await self._prefetch_write(space_id, insert_quads)
             async with self.backend.db_impl.connection_pool.acquire() as conn:
                 async with conn.transaction():
                     # Serialize on the entity, before anything is read or
@@ -2333,6 +2367,12 @@ class SparqlSQLBackendAdapter(KGBackendInterface):
 
             _removed: List[str] = []
 
+            # PREFETCH BEFORE THE LOCK (write-performance plan P1.3): warm the
+            # index pages this write will touch while nothing is held, so the
+            # entity lock covers a warm insert. Best effort, never raises.
+            if insert_quads:
+                await self._prefetch_write(space_id, insert_quads)
+            _mark("prefetch")
             async with _write_conn(self.backend.db_impl.connection_pool, conn) as conn:
                 _mark("acquire")
 

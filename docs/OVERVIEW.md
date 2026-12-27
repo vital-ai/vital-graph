@@ -45,6 +45,14 @@ pipeline: parse (Jena sidecar) → collect (algebra → IR) → emit (IR → SQL
 Includes compile caching, term caching, auxiliary table rewrites, and full
 SPARQL UPDATE support.
 
+Queries use **simple entailment only**: no RDFS or OWL inference. A query for
+instances of a class does not return instances of its subclasses. To include
+them, write the hierarchy into the query with a property path:
+
+    ?x rdf:type/rdfs:subClassOf* <http://example.org/Class> .
+
+`SERVICE` (federation) is refused, and `LOAD` does not fetch remote data.
+
 ### RDF Quad Store
 
 PostgreSQL-native storage using a term table (deduplicated URIs/literals with

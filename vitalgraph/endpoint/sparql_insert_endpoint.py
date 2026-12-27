@@ -133,7 +133,8 @@ class SPARQLInsertEndpoint:
             import time
             start_time = time.time()
         
-            success = await backend.execute_sparql_update(space_id, update)
+            from vitalgraph.endpoint.sparql_update_result import run_sparql_update
+            success, reason = await run_sparql_update(backend, space_id, update)
             
             insert_time = time.time() - start_time
             
@@ -153,7 +154,7 @@ class SPARQLInsertEndpoint:
                     status=OperationStatus.STORE_FAILED,
                     message="Update failed",
                     insert_time=insert_time,
-                    error="Update operation returned false"
+                    error=reason or "Update operation returned false"
                 )
 
         except HTTPException:

@@ -111,7 +111,8 @@ class SPARQLDeleteEndpoint:
             import time
             start_time = time.time()
         
-            success = await db_space_impl.execute_sparql_update(space_id, update)
+            from vitalgraph.endpoint.sparql_update_result import run_sparql_update
+            success, reason = await run_sparql_update(db_space_impl, space_id, update)
             
             delete_time = time.time() - start_time
             
@@ -126,7 +127,7 @@ class SPARQLDeleteEndpoint:
                     status=OperationStatus.STORE_FAILED,
                     message="Delete failed",
                     delete_time=delete_time,
-                    error="Delete operation returned false"
+                    error=reason or "Delete operation returned false"
                 )
 
         except HTTPException:

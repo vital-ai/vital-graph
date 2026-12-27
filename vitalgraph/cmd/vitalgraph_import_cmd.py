@@ -107,6 +107,14 @@ async def _run(args: argparse.Namespace) -> int:
                   f"Create it first with vitalgraphadmin.", file=sys.stderr)
             return 1
 
+        # Load the space's storage key, as the import job does. Without it,
+        # table names fall back to `<space_id>_term` and every storage-keyed
+        # (newly created) space failed with "Table ... does not exist"
+        # (`issues/376` item 15).
+        from vitalgraph.db.sparql_sql.space_storage_key import load_storage_keys
+        async with pool.acquire() as conn:
+            await load_storage_keys(conn, args.space_id)
+
         # Resolve graph URI
         graph_uri = args.graph_uri or f"urn:{args.space_id}"
 
@@ -198,7 +206,8 @@ async def _run(args: argparse.Namespace) -> int:
             print("⚠️  Import cancelled.", file=sys.stderr)
             return 2
         elif result.get("success"):
-            quads = result.get("quads", result.get("records", 0))
+            # Incremental imports report `quads_inserted` (`issues/376` item 16).
+            quads = result.get("quads", result.get("quads_inserted", result.get("records", 0)))
             elapsed = result.get("elapsed_seconds", 0)
             print(f"✅ Import complete: {quads:,} quads in {elapsed:.1f}s",
                   file=sys.stderr)

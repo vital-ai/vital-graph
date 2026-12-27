@@ -370,7 +370,11 @@ class ImportExportJobManager:
                 await self._update_status(
                     job_id, "completed",
                     progress_pct=100.0,
-                    records_done=result.get("quads", result.get("records", 0)),
+                    # The incremental importers report `quads_inserted`; reading only
+                    # `quads` recorded 0 for every successful job API import
+                    # (`issues/376` item 16).
+                    records_done=result.get(
+                        "quads", result.get("quads_inserted", result.get("records", 0))),
                     completed_at=True,
                 )
                 # Nudge the backfill task so it stamps server-managed
@@ -380,14 +384,16 @@ class ImportExportJobManager:
             else:
                 await self._update_status(
                     job_id, "failed",
-                    error_message=result.get("error", "Unknown error"),
+                    error_message=result.get("error") or "Unknown error",
                 )
 
         except Exception as e:
             logger.exception("Job %s failed with exception", job_id)
             await self._update_status(
                 job_id, "failed",
-                error_message=str(e),
+                # A bare TimeoutError has no text; never record an empty
+                # reason (`issues/376` item 9).
+                error_message=str(e) or type(e).__name__,
             )
 
     async def _run_import(
