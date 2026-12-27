@@ -52,9 +52,9 @@
     "@vital-ai/vital-model-utils": "^0.1.7",
     "@vital-ai/vital-kg-model-ts": "^0.1.0",
     "@types/node": "^22.0.0",
-    "tsup": "^8.0.0",
+    "tsup": "^9.0.0",
     "typescript": "~5.7.0",
-    "vitest": "^3.2.7",
+    "vitest": "^4.1.12",
     "eslint": "^9.0.0",
     "typescript-eslint": "^8.0.0"
   }
