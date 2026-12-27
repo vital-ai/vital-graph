@@ -2,6 +2,166 @@
 
 Notable changes per release. Dates are the release date, not the first commit.
 
+## 0.0.52 — 2026-12-27
+
+7 commits since 0.0.51.
+
+**Large writes are faster** (`377`). A 10,000-quad write no longer rebuilds the
+space's histograms, skips lookups for subjects it has just created, warms its
+index pages before it takes its lock, and the maintenance job waits for it.
+Also: **FTS field weights**, **frame form types**, two KG type search mappings
+instead of four, and 16 fixes.
+
+The TypeScript client 0.1.9 carries the new search-mapping and KG entity
+options.
+
+**Before deploying, read §Per install: two required steps, one of them after
+the server.** Upgrading from 0.0.50 straight to 0.0.52 also needs 0.0.51's
+step.
+
+### Per install
+
+Run as the role that owns the tables (`vitalgraph_user` on production). Each
+step is idempotent and dry-run by default, and takes `--dsn`.
+
+1. `python -m vitalgraph.db.migrations.migrate_fts_field_weights`, then
+   `--apply`. **Either side of the deploy.**
+   - Adds `weight` to every `{space}_search_mapping_property`, and
+     `search_text_weighted` plus the weighted tsv trigger to every FTS table
+     (and `entity_registry_fts_entity` if present).
+   - Changes no ranking by itself: both columns start NULL and no stored
+     tsvector is rewritten.
+   - One short transaction per table, bounded by `--lock-timeout` (10 s). A
+     table that times out is reported; re-run it.
+   - A server running without it indexes unweighted, logs the missing step
+     once per table, and picks up the columns within 5 minutes.
+2. `python -m vitalgraph.db.migrations.migrate_kgtype_redundant_mappings`, then
+   `--apply`, **after the new server is serving**: an older server expects four
+   KG type mappings and would recreate them.
+   - Removes each space's KGEntityType / KGFrameType `kgtype_default` mappings.
+     As older versions created them they indexed what the base mapping does, so
+     no search result changes.
+   - A mapping an operator customised is removed too, and that space's types
+     are re-queued; the dry run says which. **Read it first.**
+3. Optional, per space with KG type search (at least `sp_kg_types`):
+   `POST /api/graphs/kgtypes/search-setup?space_id=…` applies the default
+   weights and **re-indexes every type in the space**. Run it in a quiet
+   window. Until then, type search ranks as before.
+4. Optional: `scripts/backfill_kg_form_types.py --all --dry-run`, then per
+   space. Stamps Assertion or Aspect on frames that have no form type. The dry
+   run's `changed` count is the number of frames that move between the Frames
+   tabs. Cost not measured at scale: dry-run one large space first.
+
+**No step** for the write-path changes, the fixes or the removals. Before
+deploying, check that no config uses `type: oxigraph` (it never worked).
+
+### Changed — large writes (`377`)
+
+- **No histogram rebuild on an ordinary large write.** A write rebuilds value
+  histograms only if it grows the space by 50% or more; it used to whenever it
+  held 10,000+ quads. A failed rebuild logs its real exception. On a week of
+  one production install's logs, this alone takes writes over 30 s from ~600 to
+  ~24.
+- **New subjects skip the derived-table lookups,** using which terms the write
+  itself inserted; edge rows are built from the write's own quads.
+- **Write prefetch.** Before a write of 1,000+ quads takes its transaction and
+  lock, parallel read-only probes on their own small pool warm the quad and
+  term index pages it will touch. Locally: quad-insert disk reads down 95%,
+  insert ~2.1 s → ~0.7 s. Best effort: a timeout or error skips it.
+- **Maintenance waits for large writes.** A write of 1,000+ quads holds a
+  shared transaction-level advisory lock; the maintenance job waits before each
+  step while any is held, for at most 120 s per step, and logs the wait.
+
+Settings, all optional (environment variables):
+
+| variable | default | |
+|---|---|---|
+| `VG_WRITE_PREFETCH` | on | `0` turns the prefetch off |
+| `VG_WRITE_PREFETCH_POOL` | 4 | the prefetch pool's max connections per server process |
+| `VG_WRITE_PREFETCH_MIN_QUADS` | 1000 | smallest write that prefetches |
+| `VG_WRITE_PREFETCH_TIMEOUT` | 5 | seconds, also the probes' statement and lock timeout |
+| `VG_MAINTENANCE_YIELD_MIN_QUADS` | 1000 | smallest write maintenance waits for |
+| `VG_MAINTENANCE_YIELD_MAX_S` | 120 | longest wait per step; `0` turns waiting off |
+| `VG_MAINTENANCE_YIELD_POLL_S` | 1 | re-check interval |
+| `VG_MAINTENANCE_MAX_PARALLEL_WORKERS` | unset | caps parallel workers for maintenance queries |
+
+### Added — FTS field weights
+
+- A search-mapping property can carry a weight `A`-`D` (none = `D`). Rows of a
+  mapping that weights anything above `D` store per-weight texts, and the
+  trigger builds a weighted tsvector, so `ts_rank_cd` scores a name match above
+  a description match.
+- The weighted texts carry a fingerprint of `search_text`, so a server that
+  updates only `search_text` (an older build, after a rollback) gets a plain
+  tsvector rather than a stale weighted one.
+- **Defaults:** KG type search weights the type's name and slot type name /
+  label A and its description B; the entity registry weights the primary name
+  A and aliases B.
+- **Unchanged by design:** unweighted indexes (the trigger computes exactly the
+  old tsvector) and hybrid search (its lexical arm ranks with equal weights).
+- API: `PUT /api/search-mappings/{mapping_id}/properties/{property_id}` sets or
+  clears a weight; `weight` on property create and on every property returned;
+  config export / apply carry it. Python `add_property(weight=)` /
+  `set_property_weight`, TS `setPropertyWeight` / `weight`. UI: a weight
+  selector on the search-mapping detail page.
+
+### Added — frame form types
+
+- `GET /api/graphs/kgentities` (list and count) filters on `form_type`
+  (`DYNAMIC`, `STRUCTURED` or a URI). Python `form_type=`, TS `form_type`. UI: a
+  form-type filter on the KG Entities page.
+- `scripts/backfill_kg_form_types.py` (§Per install 4). Frames are Aspect when
+  an `Edge_hasEntityKGFrame` or `Edge_hasKGFrame` in their graph points at them,
+  else Assertion. It never changes an existing value or touches entities.
+
+### Changed — behaviour a caller will see
+
+- **KG type search uses two `kgtype_default` mappings, base and KGSlotType.**
+  `GET /api/graphs/kgtypes/search-setup` reports `mappings_expected: 2`; the
+  POST removes the two old mappings from its space and answers `updated`.
+- **NUL characters and lone surrogates in text are refused** as
+  `invalid_request` with a reason, on REST, SPARQL and import. They were a 500
+  or a PostgreSQL error (`376`).
+- **SPARQL timeouts and update refusals keep their message**; an unknown update
+  type raises (`376`).
+- **Upload filenames are reduced to their base name**, so a `../` name stays in
+  staging; deleting a job removes its staged upload (`376`).
+- Post-commit sync failures log at WARNING; query results no longer log at INFO
+  (`376`).
+- The docs state that only simple entailment is supported: no RDFS / OWL
+  inference, and `SERVICE` is refused (`376`).
+
+### Removed
+
+- The `oxigraph` backend type. It named a package of empty files and failed on
+  import; a config naming it now gets "Unsupported backend type".
+- The unregistered `/api/vector-mappings` server and client code (search
+  mappings replaced it). `migrate_vector_geo_schema` no longer creates the
+  retired `{space}_vector_mapping` tables.
+- 19 empty stub modules, and the unused `transfer_utils` URL fetcher (`376`).
+
+### Dependencies
+
+- TS client dev tools: `vitest` 4.1.12, `tsup` 9 (`esbuild` 0.28.2). Clears the
+  `esbuild`, `tinypool` and `@vitest/mocker` advisories; none ships in the
+  client.
+
+### Fixed
+
+- **Space rename, re-key and the storage-key migration refused every space
+  created on 0.0.51,** or migrated by `migrate_mapping_key_unique`: the
+  `uq_{space}_*_mapping_key` indexes were not mappable. Nothing was changed when
+  it refused (`378`).
+- Any N-Triples or N-Quads import containing a blank node failed with "too many
+  values to unpack" (`359`).
+- A full FTS re-populate kept each existing row's old tsvector. It now
+  recomputes.
+- The import CLI works on storage-keyed spaces; a job import reports its quad
+  count; the graph-registration watch ignores `urn:default` (`376`).
+- `migrate_mapping_key_unique`'s docstring said order against the deploy did
+  not matter; it now says to run it after the new server, as the 0.0.51 notes
+  do.
+
 ## 0.0.51 — 2026-12-15
 
 22 commits since 0.0.50.
