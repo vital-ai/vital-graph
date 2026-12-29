@@ -83,6 +83,21 @@ async def test_the_probes_cover_the_write_key_indexes(test_space, pg_pool):
     assert set(t_idx) == {("term_uuid",), ("term_text",)}, t_idx
 
 
+async def test_the_probes_cover_the_edge_tables_key_indexes(test_space, pg_pool):
+    """P1.3 step 2: every plain edge index whose keys an edge row supplies."""
+    wp.reset_index_cache()
+    e = f"{space_prefix(test_space)}_edge"
+    async with pg_pool.acquire() as c:
+        e_idx = await wp.probed_indexes(c, e, wp.EDGE_KEY_COLS)
+        defs = [r[0] for r in await c.fetch("SELECT indexdef FROM pg_indexes WHERE tablename = $1", e)]
+    assert defs, f"no indexes on {e}"
+    for d in defs:
+        key = tuple(k.strip() for k in d.split("(", 1)[1].split(")", 1)[0].split(","))
+        if all(k in wp.EDGE_KEY_COLS for k in key) and " WHERE " not in d:
+            assert key in e_idx, f"{d} is not probed"
+    assert ("source_node_uuid", "dest_node_uuid") in e_idx and ("edge_uuid",) in e_idx, e_idx
+
+
 async def test_a_write_prefetches_once(runs, space_impl, test_space, pg_pool):
     await space_impl.add_rdf_quads_batch_bulk(test_space, _quads("a"))
     assert len(runs) == 1 and runs[0] and runs[0]["probes"] > 0, runs

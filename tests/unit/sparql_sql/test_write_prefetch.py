@@ -42,6 +42,26 @@ def test_jobs_cover_every_index_with_sorted_distinct_keys_in_parts():
     assert len(by_sql) == 4
 
 
+def test_the_edge_rows_are_probed_on_every_edge_index():
+    """P1.3 step 2: the edge table's rows come from the write's quads."""
+    from vitalgraph.db.sparql_sql.sync_edge_table import (
+        _EDGE_DST_UUID, _EDGE_SRC_UUID, _VITALTYPE_UUID, edge_rows_from_quads)
+    g, e1, e2, a, b, et = (_u(n) for n in (1, 20, 21, 30, 31, 40))
+    quads = [(e1, _EDGE_SRC_UUID, a, g), (e1, _EDGE_DST_UUID, b, g), (e1, _VITALTYPE_UUID, et, g),
+             (e2, _EDGE_SRC_UUID, b, g), (e2, _EDGE_DST_UUID, a, g)]        # e2: no vitaltype
+    rows = edge_rows_from_quads(quads, {q[0] for q in quads})
+    edge_idx = [("edge_uuid", "context_uuid"), ("source_node_uuid", "dest_node_uuid"),
+                ("edge_type_uuid", "dest_node_uuid"), ("context_uuid",)]
+    jobs = wp.probe_jobs("q", [], [], "t", [], [], parts=1,
+                         extra=[("e", edge_idx, wp.EDGE_KEY_COLS, rows, wp._EDGE_POS)])
+    by_sql = {sql: args for sql, args in jobs}
+    assert by_sql[wp.probe_sql("e", ("edge_uuid", "context_uuid"), wp.EDGE_KEY_COLS)] == [[e1, e2], [g, g]]
+    assert by_sql[wp.probe_sql("e", ("source_node_uuid", "dest_node_uuid"), wp.EDGE_KEY_COLS)] == [[a, b], [b, a]]
+    # The untyped edge has no type key: only e1 is probed there.
+    assert by_sql[wp.probe_sql("e", ("edge_type_uuid", "dest_node_uuid"), wp.EDGE_KEY_COLS)] == [[et], [b]]
+    assert by_sql[wp.probe_sql("e", ("context_uuid",), wp.EDGE_KEY_COLS)] == [[g]]
+
+
 def test_null_keys_are_not_probed():
     jobs = wp.probe_jobs("q", [], [], "t", [("term_text",)], [(_u(1), None)], parts=1)
     assert jobs == []
@@ -134,3 +154,40 @@ def test_only_plain_key_column_btree_and_hash_indexes_are_probed():
     cols = asyncio.run(wp.probed_indexes(conn, "tbl", {**wp.QUAD_KEY_COLS, **wp.TERM_KEY_COLS}))
     assert cols == [("subject_uuid",), ("term_text",)]
     wp.reset_index_cache()
+
+
+def test_the_derived_probes_can_be_switched_off(monkeypatch):
+    """`VG_WRITE_PREFETCH_DERIVED=0`: the edge table's catalog is not even read."""
+    seen = []
+
+    async def fake_indexes(conn, table, key_cols):
+        seen.append(table)
+        return [("subject_uuid",)] if key_cols is wp.QUAD_KEY_COLS else []
+
+    class Pool:
+        def acquire(self, timeout=None):
+            import contextlib
+
+            @contextlib.asynccontextmanager
+            async def ctx():
+                class C:
+                    async def fetchval(self, *a):
+                        return 0
+                yield C()
+            return ctx()
+
+    class Db:
+        async def write_prefetch_pool(self, size, timeout):
+            return Pool()
+
+    monkeypatch.setattr(wp, "probed_indexes", fake_indexes)
+    monkeypatch.setattr(wp, "MIN_QUADS", 1)
+    monkeypatch.setattr(wp, "ENABLED", True)
+    rows = [(_u(1), _u(2), _u(3), _u(4))]
+    monkeypatch.setattr(wp, "DERIVED", False)
+    assert asyncio.run(wp.prefetch(Db(), "sp", rows, []))
+    assert not any(t.endswith("_edge") for t in seen), seen
+    seen.clear()
+    monkeypatch.setattr(wp, "DERIVED", True)
+    assert asyncio.run(wp.prefetch(Db(), "sp", rows, []))
+    assert any(t.endswith("_edge") for t in seen), seen

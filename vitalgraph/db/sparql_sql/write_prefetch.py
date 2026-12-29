@@ -27,7 +27,16 @@ RULES
   object's whole run of index entries (production's plan estimated 1.09M rows
   for the object probe), which made the local prefetch 3-6x slower.
 
-WHICH INDEXES. Read from the catalog for the quad and term tables, once per
+DERIVED TABLES (P1.3 step 2). The edge table's rows are a pure function of the
+write's quads (`sync_edge_table.edge_rows_from_quads`), so its indexes are
+probed the same way, with the rows the write will insert. Once the quad and
+term inserts were prefetched, the edge sync became the largest phase of a
+large write: every new edge lands on a random leaf of most of its seven
+indexes, read one at a time. Measured cold on a 14.4M-quad space (5 runs per
+arm): the edge insert's disk reads fell ~94% and the edge sync ~11x, with no
+added prefetch time (the edge probes run alongside the others).
+
+WHICH INDEXES. Read from the catalog for the quad, term and edge tables, once per
 table per process, so a new index is covered without a code change and an
 index an install has dropped is not probed. Only plain btree/hash indexes
 whose key columns are all write keys (subject/predicate/object/context uuid,
@@ -60,12 +69,17 @@ ENABLED = _env_flag("VG_WRITE_PREFETCH", True)
 POOL_SIZE = int(os.getenv("VG_WRITE_PREFETCH_POOL", "4"))
 MIN_QUADS = int(os.getenv("VG_WRITE_PREFETCH_MIN_QUADS", "1000"))
 TIMEOUT_S = float(os.getenv("VG_WRITE_PREFETCH_TIMEOUT", "5"))
+#: The derived-table probes (edge table, P1.3 step 2); `VG_WRITE_PREFETCH_DERIVED=0`
+#: keeps only the quad and term probes.
+DERIVED = _env_flag("VG_WRITE_PREFETCH_DERIVED", True)
 
 #: Columns a probe can key on, with their SQL array type. An index with any
 #: other key column is not probed.
 QUAD_KEY_COLS = {"subject_uuid": "uuid", "predicate_uuid": "uuid",
                  "object_uuid": "uuid", "context_uuid": "uuid"}
 TERM_KEY_COLS = {"term_uuid": "uuid", "term_text": "text"}
+EDGE_KEY_COLS = {"edge_uuid": "uuid", "source_node_uuid": "uuid", "dest_node_uuid": "uuid",
+                 "context_uuid": "uuid", "edge_type_uuid": "uuid"}
 PROBED_AMS = ("btree", "hash")
 
 # One prefetch, one write. A caller that prefetches EARLY (before its own
@@ -146,11 +160,14 @@ def probe_sql(table: str, cols: Sequence[str], key_cols: Dict[str, str]) -> str:
 
 _QUAD_POS = {"subject_uuid": 0, "predicate_uuid": 1, "object_uuid": 2, "context_uuid": 3}
 _TERM_POS = {"term_uuid": 0, "term_text": 1}
+#: `edge_rows_from_quads` row layout.
+_EDGE_POS = {"edge_uuid": 0, "source_node_uuid": 1, "dest_node_uuid": 2,
+             "context_uuid": 3, "edge_type_uuid": 4}
 
 
 def probe_jobs(quad_table: str, quad_indexes, quad_rows,
                term_table: str, term_indexes, term_rows,
-               parts: int) -> List[Tuple[str, list]]:
+               parts: int, extra: Sequence[tuple] = ()) -> List[Tuple[str, list]]:
     """`(sql, args)` per probe and part.
 
     Keys are deduplicated and SORTED, so each part reads a contiguous key range
@@ -174,6 +191,10 @@ def probe_jobs(quad_table: str, quad_indexes, quad_rows,
         add(quad_table, cols, QUAD_KEY_COLS, quad_rows, _QUAD_POS)
     for cols in term_indexes:
         add(term_table, cols, TERM_KEY_COLS, term_rows, _TERM_POS)
+    # `extra`: (table, indexes, key_cols, rows, pos) for the derived tables.
+    for table, indexes, key_cols, rows, pos in extra:
+        for cols in indexes:
+            add(table, cols, key_cols, rows, pos)
     return jobs
 
 
@@ -200,18 +221,26 @@ async def prefetch(db_impl, space_id: str, quad_rows: Sequence[tuple],
         if pool is None:
             return None
         from .space_names import space_prefix
+        from .sync_edge_table import edge_rows_from_quads
         quad_table = f"{space_prefix(space_id)}_rdf_quad"
         term_table = f"{space_prefix(space_id)}_term"
+        edge_table = f"{space_prefix(space_id)}_edge"
         async with pool.acquire(timeout=TIMEOUT_S) as c:
             q_idx = await probed_indexes(c, quad_table, QUAD_KEY_COLS)
             t_idx = await probed_indexes(c, term_table, TERM_KEY_COLS)
+            e_idx = await probed_indexes(c, edge_table, EDGE_KEY_COLS) if DERIVED else []
+        # Every subject, new or not: probing an existing edge's keys only
+        # warms pages the write's edge sync may read anyway.
+        edge_rows = (edge_rows_from_quads(quad_rows, {r[0] for r in quad_rows})
+                     if e_idx else [])
         jobs = probe_jobs(quad_table, q_idx, quad_rows, term_table, t_idx,
-                          term_rows, parts=max(1, POOL_SIZE // 2))
+                          term_rows, parts=max(1, POOL_SIZE // 2),
+                          extra=[(edge_table, e_idx, EDGE_KEY_COLS, edge_rows, _EDGE_POS)])
         await asyncio.wait_for(_run_jobs(pool, jobs, TIMEOUT_S), TIMEOUT_S)
         out = {"ms": round((time.monotonic() - t0) * 1000), "probes": len(jobs)}
-        logger.info("⏱️  write prefetch %s: %d quads, %d terms, %d probes over %d "
-                    "indexes in %d ms", space_id, len(quad_rows), len(term_rows),
-                    len(jobs), len(q_idx) + len(t_idx), out["ms"])
+        logger.info("⏱️  write prefetch %s: %d quads, %d terms, %d edges, %d probes over %d "
+                    "indexes in %d ms", space_id, len(quad_rows), len(term_rows), len(edge_rows),
+                    len(jobs), len(q_idx) + len(t_idx) + len(e_idx), out["ms"])
         return out
     except Exception as exc:  # best effort: the write runs as it would have
         from ...utils.exception_detail import describe_exception
