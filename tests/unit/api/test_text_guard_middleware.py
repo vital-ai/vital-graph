@@ -172,10 +172,14 @@ def test_find_bad_text_checks_query_names_as_well():
 
 def test_the_app_installs_the_guard():
     """Wired in the real app, innermost (added before CORS)."""
-    import inspect
-    from vitalgraph.impl import vitalgraphapp_impl as A
+    # Read the source, do not import it: the module imports the session
+    # middleware, which needs `itsdangerous`, a server-only dependency the
+    # unit job (`.[dev]`) does not install.
+    import importlib.util
+    from pathlib import Path
 
-    src = inspect.getsource(A)
+    spec = importlib.util.find_spec("vitalgraph.impl")
+    src = (Path(spec.submodule_search_locations[0]) / "vitalgraphapp_impl.py").read_text()
     guard = src.index("add_middleware(TextGuardMiddleware)")
     assert guard < src.index("CORSMiddleware,")
     assert guard < src.index("add_middleware(RequestBoundsMiddleware)")
