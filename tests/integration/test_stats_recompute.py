@@ -330,6 +330,85 @@ async def test_recompute_streams_the_aggregate_and_restores_the_setting(
         "recompute leaked enable_hashagg to the caller's session")
 
 
+def _plan_nodes(node, depth=0):
+    yield node, depth
+    for child in node.get("Plans", []):
+        yield from _plan_nodes(child, depth + 1)
+
+
+async def test_the_parallel_pair_aggregate_sorts_no_group_set(pg_conn, skewed_space):
+    """Under the window, no full Sort: the key order matches the index.
+
+    `issues/351`. Written as `GROUP BY 1, 2, 3` (predicate, object, context) and
+    `PARTITION BY predicate, context`, a deployment's parallel plan sorted every
+    partial group for the merge, and the window sorted every group again. Those
+    two sorts were the bulk of a recompute that reached the maintenance
+    statement limit. In index order the partials merge with no sort and the
+    window gets an Incremental Sort presorted on (context, predicate).
+
+    Parallelism is forced so even this small table plans the way a large one
+    does. The old SQL fails here on the window's full Sort.
+    """
+    import json as _json
+
+    sp, _P = skewed_space
+    t_quad = f"{space_prefix(sp)}_rdf_quad"
+    async with pg_conn.transaction():
+        for setting in ("enable_hashagg = off", "enable_seqscan = off",
+                        "parallel_setup_cost = 0", "parallel_tuple_cost = 0",
+                        "min_parallel_index_scan_size = 0",
+                        "min_parallel_table_scan_size = 0",
+                        "max_parallel_workers_per_gather = 2"):
+            await pg_conn.execute(f"SET LOCAL {setting}")
+        raw = await pg_conn.fetchval(
+            "EXPLAIN (FORMAT JSON) " + S.pair_stats_select_sql(t_quad, 1000))
+    plan = (_json.loads(raw) if isinstance(raw, str) else raw)[0]["Plan"]
+    nodes = list(_plan_nodes(plan))
+    kinds = [n["Node Type"] for n, _ in nodes]
+    assert "WindowAgg" in kinds, kinds
+    window_depth = next(d for n, d in nodes if n["Node Type"] == "WindowAgg")
+    below = [n for n, d in nodes if d > window_depth]
+    full_sorts = [n.get("Sort Key") for n in below if n["Node Type"] == "Sort"]
+    assert not full_sorts, (
+        f"a full Sort under the window: {full_sorts}. The pair aggregate's keys "
+        f"must be written in idx_quad_ctx_pred order (context, predicate, "
+        f"object), or every group is sorted (`issues/351`). Plan: {kinds}")
+    assert any(n["Node Type"] == "Incremental Sort" for n in below), kinds
+
+
+async def test_a_failed_aggregate_raises_its_own_error_and_leaks_nothing(
+        pg_pool, pg_conn, skewed_space):
+    """The aggregate's error must reach the caller, not a follow-on one.
+
+    The restore of `enable_hashagg` ran in a `finally`. When the aggregate
+    failed (a statement timeout on a large space), the transaction was aborted,
+    the restore failed with InFailedSQLTransactionError, and that REPLACED the
+    real error: maintenance logged "current transaction is aborted" and never
+    said the recompute had timed out (`issues/351`).
+
+    Made deterministic with a lock: another connection holds ACCESS EXCLUSIVE
+    on the quad table, so the aggregate's read waits and dies at lock_timeout.
+    """
+    import asyncpg
+
+    sp, _P = skewed_space
+    t_quad = f"{space_prefix(sp)}_rdf_quad"
+    before = await pg_conn.fetchval("SHOW enable_hashagg")
+    async with pg_pool.acquire() as holder:
+        async with holder.transaction():
+            await holder.execute(f"LOCK TABLE {t_quad} IN ACCESS EXCLUSIVE MODE")
+            await pg_conn.execute("SET lock_timeout = '200ms'")
+            try:
+                with pytest.raises(asyncpg.LockNotAvailableError):
+                    await S.recompute_stats_tables(pg_conn, sp, keep_top_n=1000)
+            finally:
+                await pg_conn.execute("RESET lock_timeout")
+    assert await pg_conn.fetchval("SHOW enable_hashagg") == before, (
+        "a failed recompute leaked enable_hashagg to the caller's session")
+    # And the connection is usable: nothing was left aborted.
+    assert await pg_conn.fetchval("SELECT 1") == 1
+
+
 async def test_the_index_the_streaming_aggregate_needs_is_still_created(pg_conn):
     """`idx_{space}_quad_po` is the precondition, not an optimisation.
 

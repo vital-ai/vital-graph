@@ -59,9 +59,8 @@ deploying, check that no config uses `type: oxigraph` (it never worked).
 
 - **No histogram rebuild on an ordinary large write.** A write rebuilds value
   histograms only if it grows the space by 50% or more; it used to whenever it
-  held 10,000+ quads. A failed rebuild logs its real exception. On a week of
-  one production install's logs, this alone takes writes over 30 s from ~600 to
-  ~24.
+  held 10,000+ quads. A failed rebuild logs its real exception. For a space
+  much larger than the write, this phase was most of the write's time.
 - **New subjects skip the derived-table lookups,** using which terms the write
   itself inserted; edge rows are built from the write's own quads.
 - **Write prefetch.** Before a write of 1,000+ quads takes its transaction and

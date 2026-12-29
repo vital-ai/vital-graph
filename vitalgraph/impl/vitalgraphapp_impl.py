@@ -175,6 +175,13 @@ class VitalGraphAppImpl:
             self.logger.debug(f"🔍 RESPONSE STATUS: {response.status_code}")
             return response
         
+        # Refuse NUL / lone-surrogate text in any route's path, query or
+        # JSON / form body with a 422, before it reaches PostgreSQL as a 500
+        # (issues/379). Added FIRST so it is innermost: CORS, metrics and the
+        # request bounds all apply to its answer.
+        from ..api.text_guard_middleware import TextGuardMiddleware
+        self.app.add_middleware(TextGuardMiddleware)
+
         # Add CORS middleware
         self.app.add_middleware(
             CORSMiddleware,

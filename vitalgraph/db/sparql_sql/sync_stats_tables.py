@@ -31,6 +31,28 @@ STATS_MIN_ROW_COUNT = 2
 # for an uncapped table on a 50M-quad space.
 STATS_KEEP_DEFAULT = 50_000
 
+
+def pair_stats_select_sql(t_quad: str, n: int) -> str:
+    """The pair aggregate `recompute_stats_tables` stores, as one SELECT.
+
+    Separate so a test can `EXPLAIN` exactly what the recompute runs
+    (`issues/351`). Run it with `enable_hashagg = off`, as the recompute does.
+    """
+    return f"""
+    SELECT predicate_uuid, object_uuid, context_uuid, rc FROM (
+      SELECT predicate_uuid, object_uuid, context_uuid, count(*) AS rc,
+             -- Keys in `idx_{{space}}_quad_ctx_pred` order, here and in
+             -- the GROUP BY: see `recompute_stats_tables` (`issues/351`).
+             row_number() OVER (PARTITION BY context_uuid, predicate_uuid
+                                ORDER BY count(*) DESC, object_uuid) AS rn
+        FROM {t_quad}
+       GROUP BY context_uuid, predicate_uuid, object_uuid
+      HAVING count(*) >= {STATS_MIN_ROW_COUNT}) r
+         ORDER BY rn ASC, rc DESC
+         LIMIT {n}
+    """
+
+
 def absence_bounds(quad_stats, pred_stats=None) -> Dict:
     """Per predicate, the size to assume for a pair that is NOT stored.
 
@@ -222,11 +244,22 @@ async def recompute_stats_tables(conn, space_id: str,
     THE STREAMING PRECONDITION STILL HOLDS, on an index that already exists.
     The aggregate must not hash (see below), which needs the input pre-grouped.
     `idx_{space}_quad_ctx_pred` is `(context_uuid, predicate_uuid, object_uuid)`
-    -- exactly this key in a different order -- and since `GROUP BY` is
-    order-insensitive the planner reorders the group key to match it. Verified
-    on `sp_lead_synth_10k`: `GroupAggregate` with
-    `Group Key: context_uuid, predicate_uuid, object_uuid` over an index-only
-    scan of that index. No new index, and no sort.
+    -- and the query WRITES ITS KEYS IN THAT ORDER, in the `GROUP BY` and in
+    the window's `PARTITION BY` (`issues/351`).
+
+    The planner can reorder a group key itself, and does so for a serial plan.
+    It did not do it consistently for a parallel one: on a deployment's largest
+    space the partial aggregates ran in index order, then a Sort put every
+    partial group in `(predicate, object, context)` order for the merge, and the
+    window sorted every group again for `PARTITION BY predicate, context`. The
+    planner expected a small fraction of the real group count, so both sorts
+    were priced as cheap; they were the bulk of a recompute that reached the
+    maintenance statement limit. Written in index order, the same deployment's
+    plan merges the parallel partials with no sort, and the window becomes an
+    Incremental Sort presorted on `(context, predicate)`.
+
+    The result is unchanged: a partition is the same set of rows in either key
+    order, ranked by the same `ORDER BY`.
 
     NO UPPER BOUND on `row_count`. The old `<= STATS_MAX_ROW_COUNT` existed to
     bound an unbounded accumulator; `LIMIT` bounds this one. Keeping it would
@@ -302,23 +335,22 @@ async def recompute_stats_tables(conn, space_id: str,
         # space gets it from `create_space_indexes_sql`
         # (`sparql_sql_schema.py:1128`); `test_recompute_streams_the_aggregate`
         # pins that it is still emitted.
+        #
+        # RESTORED ON SUCCESS ONLY. If the aggregate fails (a statement
+        # timeout, a cancel), this transaction is aborted, and a restore run in
+        # a `finally` failed with InFailedSQLTransactionError, which REPLACED
+        # the real error: the maintenance log said "current transaction is
+        # aborted" and never "statement timeout" (`issues/351`). Nothing is lost
+        # by skipping it: the SET ran inside this transaction (or savepoint),
+        # and the rollback that `conn.transaction()` issues on the way out
+        # reverts it.
         _hashagg = await conn.fetchval("SHOW enable_hashagg")
         await conn.execute("SET enable_hashagg = off")
-        try:
-            await conn.execute(f"""
-                CREATE TEMP TABLE _new_stats ON COMMIT DROP AS
-                SELECT predicate_uuid, object_uuid, context_uuid, rc FROM (
-                  SELECT predicate_uuid, object_uuid, context_uuid, count(*) AS rc,
-                         row_number() OVER (PARTITION BY predicate_uuid, context_uuid
-                                            ORDER BY count(*) DESC, object_uuid) AS rn
-                    FROM {t_quad}
-                   GROUP BY 1, 2, 3
-                  HAVING count(*) >= {STATS_MIN_ROW_COUNT}) r
-                     ORDER BY rn ASC, rc DESC
-                     LIMIT {n}
-            """, timeout=timeout)
-        finally:
-            await conn.execute(f"SET enable_hashagg = {_hashagg}")
+        await conn.execute(f"""
+            CREATE TEMP TABLE _new_stats ON COMMIT DROP AS
+            {pair_stats_select_sql(t_quad, n)}
+        """, timeout=timeout)
+        await conn.execute(f"SET enable_hashagg = {_hashagg}")
 
         # NOT fenced: this groups by predicate alone, which is ~20 groups, so
         # the hash is tiny and the planner already picks a parallel index-only
@@ -357,16 +389,16 @@ async def recompute_stats_tables(conn, space_id: str,
         if with_objects:
             _hashagg = await conn.fetchval("SHOW enable_hashagg")
             await conn.execute("SET enable_hashagg = off")
-            try:
-                await conn.execute(f"""
-                    CREATE TEMP TABLE _new_pred_objects ON COMMIT DROP AS
-                    SELECT predicate_uuid, count(*) AS object_count
-                      FROM (SELECT predicate_uuid, object_uuid FROM {t_quad}
-                             GROUP BY 1, 2) po
-                     GROUP BY predicate_uuid
-                """, timeout=timeout)
-            finally:
-                await conn.execute(f"SET enable_hashagg = {_hashagg}")
+            # Restored on success only, as for `_new_stats` above: a restore
+            # in an aborted transaction hid the real error (`issues/351`).
+            await conn.execute(f"""
+                CREATE TEMP TABLE _new_pred_objects ON COMMIT DROP AS
+                SELECT predicate_uuid, count(*) AS object_count
+                  FROM (SELECT predicate_uuid, object_uuid FROM {t_quad}
+                         GROUP BY 1, 2) po
+                 GROUP BY predicate_uuid
+            """, timeout=timeout)
+            await conn.execute(f"SET enable_hashagg = {_hashagg}")
 
         await conn.execute(f"DELETE FROM {t_pred}", timeout=timeout)
         if with_objects:

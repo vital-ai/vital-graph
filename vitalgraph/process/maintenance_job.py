@@ -2266,6 +2266,18 @@ class MaintenanceJob:
                     len(due) - i, ", ".join(due[i:][:5]),
                     STATS_RECOMPUTE_CYCLE_BUDGET_S, len(done))
                 break
+            # A recompute that TIMED OUT is backed off (`issues/351`), as the
+            # probes are (`issues/270`). It stayed due, so the identical full
+            # scan ran again next cycle and timed out again. It stays due here
+            # too, but waits out the back-off. Not for an operator-forced run.
+            if not force:
+                wait = probe_backed_off("stats_recompute", space_id)
+                if wait:
+                    logger.info(
+                        "Stats recompute for %s backed off for another %.0fs "
+                        "after a timeout; rdf_stats keeps its previous counts",
+                        space_id, wait)
+                    continue
             # Each space's recompute is a full scan: let in-flight large writes
             # finish first (plan P1.5). Not for an operator-forced run.
             if not force:
@@ -2296,10 +2308,16 @@ class MaintenanceJob:
                     "next cycle",
                     space_id, type(exc).__name__, exc, exc_info=True)
                 mark_probe_converged(space_id, "stats_recompute", False)
+                if is_timeout(exc):
+                    delay = note_probe_timeout("stats_recompute", space_id)
+                    logger.warning(
+                        "Stats recompute for %s timed out; backing off %.0fs "
+                        "before the next attempt", space_id, delay)
                 # NOT marked done: a failure must stay due so the next cycle
                 # retries it. Marking it here would turn one transient error
                 # into a whole interval of planning on a stale table.
                 continue
+            clear_probe_backoff("stats_recompute", space_id)
             mark_probe_converged(space_id, "stats_recompute", True)
             mark_stats_recompute_done(space_id)
             done.append({"space_id": space_id, **result})
