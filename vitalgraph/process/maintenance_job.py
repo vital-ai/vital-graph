@@ -858,6 +858,9 @@ class MaintenanceJob:
                         len(self._excluded), ", ".join(sorted(self._excluded)))
         self._instance_id = _get_instance_id()
         self._last_cleanup: Optional[float] = None
+        # Spaces already warned about a trigram index without its pending-list
+        # limit (`_run_trgm_pending_clean`); once per process, not per cycle.
+        self._trgm_limit_reported: set = set()
 
     # ------------------------------------------------------------------
     # Public entry point
@@ -902,6 +905,11 @@ class MaintenanceJob:
             vacuum_space = self._pick_worst_for_vacuum(stats)
             if vacuum_space:
                 summary["vacuum"] = await self._timed(timings, f"vacuum({vacuum_space})", self._run_vacuum(vacuum_space))
+
+            # --- Trigram pending lists: merge them off the write path (P1.2 T1) ---
+            trgm_result = await self._timed(timings, "trgm_pending_clean", self._run_trgm_pending_clean(list(stats.keys())))
+            if trgm_result:
+                summary["trgm_pending_clean"] = trgm_result
 
             # --- Edge-table integrity (backfill worst-drifted space) ---
             edge_result = await self._timed(timings, "edge_integrity", self._run_edge_integrity(list(stats.keys())))
@@ -1879,6 +1887,52 @@ class MaintenanceJob:
                              space_id, exc)
                 continue
         return None
+
+    async def _run_trgm_pending_clean(self, space_ids: List[str]) -> Optional[Dict]:
+        """Merge each space's trigram pending list. Returns `{space: pages}` cleaned.
+
+        Write-performance plan P1.2 T1 (`trgm_pending`). The trigram index's
+        pending list is merged by whichever INSERT crosses its limit; that cost
+        ~1.0 s on four large writes in five at the server's 4 MB default. With a
+        larger per-index limit the list is merged HERE instead, every cycle, at a
+        cost nearly flat in how much is pending (cold: 1.1 s for one write's
+        entries, 1.6 s for sixteen).
+
+        Every cycle, not change-gated: an empty list is a metapage read. Runs
+        after `_yield_to_writes` like every step, so it does not compete with a
+        large write for cold pages. A space whose index still has the server
+        default is reported once per process; the merge still runs there.
+        """
+        from ..db.sparql_sql.trgm_pending import (
+            LIMIT_KB, clean_pending_list, pending_limit_kb)
+        cleaned: Dict[str, int] = {}
+        reported = self.__dict__.setdefault("_trgm_limit_reported", set())
+        for space_id in space_ids:
+            try:
+                async with self._pool.acquire() as conn:
+                    async with maintenance_timeouts(conn):
+                        t0 = time.monotonic()
+                        pages = await clean_pending_list(conn, space_id)
+                        took = time.monotonic() - t0
+                        if (LIMIT_KB > 0 and pages is not None
+                                and space_id not in reported
+                                and await pending_limit_kb(conn, space_id) is None):
+                            reported.add(space_id)
+                            logger.warning(
+                                "Space %s: its trigram index has no "
+                                "gin_pending_list_limit, so large writes still "
+                                "merge the pending list themselves (~1 s each, cold). "
+                                "Set it with `python scripts/"
+                                "migrate_trgm_pending_list_limit.py --space %s "
+                                "--apply`.", space_id, space_id)
+            except Exception as exc:
+                log_probe_failure("trgm_pending_clean", space_id, exc)
+                continue
+            if pages:
+                cleaned[space_id] = pages
+                logger.info("MaintenanceJob: trigram pending list of %s: "
+                            "%d page(s) merged in %.0f ms", space_id, pages, took * 1000)
+        return cleaned or None
 
     async def _run_space_index_check(self, space_ids: List[str]) -> Optional[Dict]:
         """Report spaces missing indexes the schema names. DETECTION ONLY.

@@ -21,6 +21,7 @@ from tests.performance.harness import (
     explain_json, uses_index, has_seq_scan_on, node_types)
 from vitalgraph.db.sparql_sql.collect import _esc, _like_escape
 from vitalgraph.db.sparql_sql.space_names import space_prefix
+from vitalgraph.db.sparql_sql.trgm_pending import clean_pending_list
 
 pytestmark = [pytest.mark.integration, skip_no_infra,
               pytest.mark.asyncio(loop_scope="session")]
@@ -50,6 +51,12 @@ async def trgm_space(pg_pool, make_space):
         await conn.copy_records_to_table(
             f"{space_prefix(sid)}_term", records=rows,
             columns=["term_uuid", "term_text", "term_type"])
+        # Merge the GIN pending list, as the maintenance cycle does (plan P1.2
+        # T1). The index's pending-list limit (32 MB) holds all 15k rows, and
+        # with the whole index pending the planner rightly prefers a seq scan
+        # over reading the list for a table this small. This test is about
+        # the escaping, so it asks about the merged index.
+        await clean_pending_list(conn, sid)
         await conn.execute(f"ANALYZE {space_prefix(sid)}_term")
     yield sid
 
