@@ -109,7 +109,7 @@ _KGENTITY_TYPES = [_u(x) for x in KGENTITY_TYPE_URIS]
 _SORT_PROPS = [_u(x) for x in SORTABLE_PROPERTY_URIS]
 
 
-def _select_rows(space_id: str, where: str) -> str:
+def _select_rows(space_id: str, where: str, seed_param: str = None) -> str:
     """The derivation itself, as one SELECT.
 
     Used verbatim by the full resync, the backfill and the incremental
@@ -120,9 +120,18 @@ def _select_rows(space_id: str, where: str) -> str:
     `$1` vitaltype predicate, `$2` the KGEntity class term uuids, `$3` the
     entity-type predicate, `$4` the sortable property predicates. `where`
     supplies any incremental restriction and its own parameters from `$5`.
+
+    `seed_param`, a uuid[] parameter: derive for exactly those subjects, DRIVEN
+    from them (`unnest`, then a primary-key probe per subject). The incremental
+    write path used `where = "q.subject_uuid = ANY($5)"` instead, and the
+    planner answered it by ANDing a bitmap of EVERY sortable-property quad in
+    the space (`quad_po`, 178,191 entries on a 14.4M-quad space) with the
+    subjects' bitmap: cold reads that track the space, not the write.
     """
     t_quad = f"{space_prefix(space_id)}_rdf_quad"
     t_term = f"{space_prefix(space_id)}_term"
+    _from = (f"(SELECT DISTINCT u FROM unnest({seed_param}::uuid[]) AS s(u)) seed "
+             f"JOIN {t_quad} q ON q.subject_uuid = seed.u" if seed_param else f"{t_quad} q")
     return f"""
         SELECT
             q.subject_uuid    AS entity_uuid,
@@ -160,7 +169,7 @@ def _select_rows(space_id: str, where: str) -> str:
             -- without a join. See the column comment in the schema: joining for
             -- it cost a deep page 2.1ms -> 123ms.
             min(et.term_text) AS entity_uri
-        FROM {t_quad} q
+        FROM {_from}
         JOIN {t_term} t ON t.term_uuid = q.object_uuid
         JOIN {t_term} et ON et.term_uuid = q.subject_uuid
         -- The population. INNER: this table describes ENTITIES, and a subject
@@ -309,7 +318,7 @@ async def sync_entity_prop_sort_after_change(
     elif doomed:
         await conn.execute(
             f"DELETE FROM {t} WHERE entity_uuid = ANY($1)", doomed)
-    sel = _select_rows(space_id, "q.subject_uuid = ANY($5)")
+    sel = _select_rows(space_id, "TRUE", seed_param="$5")
     result = await conn.execute(
         f"INSERT INTO {t} ({_INSERT_COLS}) {sel} {_ON_CONFLICT}",
         *_args(), subject_uuids)

@@ -330,7 +330,12 @@ async def sync_frame_prop_sort_after_change(
     elif doomed:
         await conn.execute(
             f"DELETE FROM {t} WHERE frame_uuid = ANY($1)", doomed)
-    sel = _select_rows(space_id, "q.subject_uuid = ANY($9)", seed_param="$9")
+    # No outer restriction: the `frames` CTE is seeded with `$9`, and `q` joins
+    # it on the subject, so `q.subject_uuid = ANY($9)` restricted nothing. It
+    # DID offer the planner a bitmap of every sortable-property quad in the
+    # space (`quad_po`, 498,334 entries on a 14.4M-quad space) ANDed with the
+    # subjects', which it took, instead of a probe per seeded frame.
+    sel = _select_rows(space_id, "TRUE", seed_param="$9")
     if warm is not None:
         # The bulk write's `write_prefetch.DerivedWarmer`: index leaves for the
         # rows this INSERT is about to write.
