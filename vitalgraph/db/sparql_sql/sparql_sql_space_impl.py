@@ -2058,11 +2058,17 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                     [u for u in unique_subjects if u not in new_subjects])
                 _t5 = _time.monotonic()
 
+                # The syncs' own tables: each warms its index leaves on the
+                # prefetch pool just before its INSERT (P1.3 step 3).
+                from .write_prefetch import derived_warmer
+                warm = derived_warmer(self._db, space_id, len(quad_rows))
+
                 # Sync frame_entity table (depends on edge table)
                 from .sync_frame_slot_table import sync_frame_slot_after_edge_insert
                 fe_inserted = await sync_frame_slot_after_edge_insert(
                     conn, space_id, unique_subjects,
-                    frames=[e[1] for e in new_edges] if all_new else None)
+                    frames=[e[1] for e in new_edges] if all_new else None,
+                    warm=warm)
                 _t5b = _time.monotonic()
 
                 # Sync entity_slot_sort (also depends on the edge table)
@@ -2070,7 +2076,7 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                 await sync_entity_slot_sort_after_edge_insert(
                     conn, space_id, unique_subjects,
                     new_subjects=new_subjects if all_new else None,
-                    new_edges=new_edges if all_new else None)
+                    new_edges=new_edges if all_new else None, warm=warm)
                 _t5c = _time.monotonic()
 
                 from .sync_entity_prop_sort import sync_entity_prop_sort_after_change
@@ -2079,8 +2085,12 @@ class SparqlSQLSpaceImpl(SpaceBackendInterface, SparqlBackendInterface):
                     conn, space_id, unique_subjects, new_subjects=new_subjects)
                 _t5d = _time.monotonic()
                 await sync_frame_prop_sort_after_change(
-                    conn, space_id, unique_subjects, new_subjects=new_subjects)
+                    conn, space_id, unique_subjects, new_subjects=new_subjects,
+                    warm=warm)
                 _t5e = _time.monotonic()
+                if warm is not None and warm.done:
+                    logger.info("⏱️  write prefetch %s, derived tables: %s",
+                                space_id, warm.summary())
 
                 # Sync stats tables
                 # See the note in remove_rdf_quads_batch_bulk: a caller that

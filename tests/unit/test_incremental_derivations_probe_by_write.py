@@ -39,7 +39,10 @@ def test_the_full_walk_keeps_the_set_based_join():
 def test_frame_slot_resolves_its_frames_before_the_insert():
     src = inspect.getsource(FS.sync_frame_slot_after_edge_insert)
     assert "_edge_owners(conn, space_id, chunk)" in src
-    insert = src[src.index("INSERT INTO"):]
-    assert "emv.source_node_uuid = ANY($4::uuid[])" in insert
-    assert "IN (" not in insert[:insert.index("ON CONFLICT")], (
+    # The derivation is built as `sel` (the warmer runs it too) and the INSERT
+    # wraps it; check the derivation itself.
+    derive = src[src.index('sel = f"""'):src.index("ON CONFLICT")]
+    assert "INSERT INTO {t_fs} ({cols})\n            {sel}" in src
+    assert "emv.source_node_uuid = ANY($4::uuid[])" in derive
+    assert "IN (" not in derive, (
         "a subquery here is hash-joined against a scan of the whole edge table")

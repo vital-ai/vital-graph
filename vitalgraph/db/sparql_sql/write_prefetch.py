@@ -23,7 +23,8 @@ RULES
   at once share it; one that cannot get a connection within the timeout skips.
 * Only for writes of at least `VG_WRITE_PREFETCH_MIN_QUADS` quads (default
   1,000). `VG_WRITE_PREFETCH=0` turns it off per install.
-* Probes are first-match (`EXISTS`), not counts: counting reads a shared
+* Probes are first-match (`EXISTS`, or the ordered `LIMIT 1` descent below),
+  not counts: counting reads a shared
   object's whole run of index entries (production's plan estimated 1.09M rows
   for the object probe), which made the local prefetch 3-6x slower.
 
@@ -35,6 +36,27 @@ large write: every new edge lands on a random leaf of most of its seven
 indexes, read one at a time. Measured cold on a 14.4M-quad space (5 runs per
 arm): the edge insert's disk reads fell ~94% and the edge sync ~11x, with no
 added prefetch time (the edge probes run alongside the others).
+
+PINNED PROBES. A btree probe is an ORDERED descent, `(x.a, x.b) >= (k.a, k.b)
+ORDER BY x.a, x.b LIMIT 1`, which only the index with exactly that column order
+can serve without a sort. A plain `EXISTS` probe let the planner answer from any
+index on the same columns: the edge `(source, dest)` probe was served by
+`dst_src`, so `src_dst` was never warmed (EXPLAIN on a 14.4M-quad space). The
+ordered descent lands on the exact leaf the insert of that key will use. Hash
+indexes (`term_tt`) keep the `EXISTS` form.
+
+THE SYNCS' OWN TABLES (P1.3 step 3: frame_slot, entity_slot_sort,
+frame_prop_sort). Their rows are derived in SQL, so they are not computed here.
+`warm_derived` runs a sync's own derivation SELECT on the write's connection
+just before its INSERT (it reads only what the write just inserted, all
+cached), and probes every btree index of the target table with those rows, in
+parallel on this pool, so the INSERT that follows finds its leaves in
+`shared_buffers`. The rows reach the probes as JSON and are read back with
+`json_populate_recordset(NULL::table, ...)`, so every column has its real type,
+arrays included, and generated columns (`value_key`) are computed with the
+table's own expression. Partial indexes are probed with their predicate, and a
+column whose index collation differs from its own (`COLLATE "C"`) is compared
+in the index's.
 
 WHICH INDEXES. Read from the catalog for the quad, term and edge tables, once per
 table per process, so a new index is covered without a code change and an
@@ -110,10 +132,19 @@ def consume_prefetched(space_id: str) -> bool:
 
 # (table name) -> list of key-column tuples, one per probed index.
 _index_cache: Dict[str, List[Tuple[str, ...]]] = {}
+# (table name, key-column tuple) -> index access method ("btree" / "hash").
+_index_am: Dict[Tuple[str, Tuple[str, ...]], str] = {}
+# (table name) -> btree index layouts for the derived-table probes.
+_layout_cache: Dict[str, List[dict]] = {}
+# (table name) -> {generated column: its expression}.
+_generated_cache: Dict[str, Dict[str, str]] = {}
 
 
 def reset_index_cache() -> None:
     _index_cache.clear()
+    _index_am.clear()
+    _layout_cache.clear()
+    _generated_cache.clear()
 
 
 async def probed_indexes(conn, table: str, key_cols: Dict[str, str]) -> List[Tuple[str, ...]]:
@@ -145,17 +176,50 @@ async def probed_indexes(conn, table: str, key_cols: Dict[str, str]) -> List[Tup
         cols = tuple(by_num.get(k) for k in list(r["keys"])[:r["nkeys"]])
         if cols and all(c in key_cols for c in cols) and cols not in out:
             out.append(cols)
+            _index_am[(table, cols)] = r["am"]
     _index_cache[table] = out
     return out
 
 
-def probe_sql(table: str, cols: Sequence[str], key_cols: Dict[str, str]) -> str:
-    """One first-match probe of `table` on `cols`, keys from parallel arrays."""
+def probe_sql(table: str, cols: Sequence[str], key_cols: Dict[str, str],
+              ordered: bool = False) -> str:
+    """One probe of `table` on `cols`, keys from parallel arrays.
+
+    `ordered` (btree): the pinned descent (`ordered_probe_sql`). Otherwise a
+    first-match `EXISTS`, which any index on the columns may serve (hash).
+    """
     arrays = ", ".join(f"${i + 1}::{key_cols[c]}[]" for i, c in enumerate(cols))
     names = ", ".join(cols)
+    source = f"unnest({arrays}) AS k({names})"
+    if ordered:
+        return ordered_probe_sql(table, {"cols": [(c, None) for c in cols]}, source)
     cond = " AND ".join(f"x.{c} = k.{c}" for c in cols)
-    return (f"SELECT count(*) FROM unnest({arrays}) AS k({names}) "
+    return (f"SELECT count(*) FROM {source} "
             f"WHERE EXISTS (SELECT 1 FROM {table} x WHERE {cond})")
+
+
+def ordered_probe_sql(table: str, layout: dict, source: str) -> str:
+    """Descend `layout`'s index once per key in `source` (alias `k`).
+
+    `(x.a, x.b) >= (k.a, k.b) ORDER BY x.a, x.b LIMIT 1` can be served without a
+    sort only by an index with exactly these leading columns in this order, so
+    the planner uses it, and the descent stops at the leaf where `k` sorts --
+    the leaf an insert of `k` writes. `layout`: `cols` as `(name, collation or
+    None)`, optional `desc` (every column descending) and `pred` (a partial
+    index's predicate; its bare column names resolve to `x`, the innermost
+    FROM).
+    """
+    def ref(alias, col, coll):
+        return f'{alias}.{col}' + (f' COLLATE "{coll}"' if coll else "")
+    cols = layout["cols"]
+    desc = layout.get("desc", False)
+    lhs = ", ".join(ref("x", c, k) for c, k in cols)
+    rhs = ", ".join(ref("k", c, k) for c, k in cols)
+    order = ", ".join(ref("x", c, k) + (" DESC" if desc else "") for c, k in cols)
+    pred = f" AND ({layout['pred']})" if layout.get("pred") else ""
+    return (f"SELECT count(*) FROM {source} CROSS JOIN LATERAL ("
+            f"SELECT 1 FROM {table} x WHERE ({lhs}) {'<=' if desc else '>='} ({rhs}){pred} "
+            f"ORDER BY {order} LIMIT 1) p")
 
 
 _QUAD_POS = {"subject_uuid": 0, "predicate_uuid": 1, "object_uuid": 2, "context_uuid": 3}
@@ -181,7 +245,8 @@ def probe_jobs(quad_table: str, quad_indexes, quad_rows,
                        if all(r[pos[c]] is not None for c in cols)})
         if not keys:
             return
-        sql = probe_sql(table, cols, key_cols)
+        sql = probe_sql(table, cols, key_cols,
+                        ordered=_index_am.get((table, tuple(cols))) == "btree")
         step = max(1, -(-len(keys) // max(1, parts)))
         for i in range(0, len(keys), step):
             part = keys[i:i + step]
@@ -288,3 +353,148 @@ async def prefetch_quads(db_impl, space_id: str, quads: Iterable[tuple]) -> Opti
         logger.info("write prefetch skipped for %s: %s", space_id, describe_exception(exc))
         return None
     return await prefetch(db_impl, space_id, quad_rows, list(terms.values()))
+
+
+# ---------------------------------------------------------------------------
+# The syncs' own tables (P1.3 step 3)
+# ---------------------------------------------------------------------------
+
+
+async def btree_layouts(conn, table: str) -> List[dict]:
+    """Every valid btree index of `table` an ordered probe can pin.
+
+    `{"name", "cols": [(column, collation or None)], "desc", "pred"}`. The
+    collation is given only where the index's differs from the column's.
+    Skipped: expression indexes and indexes mixing ASC and DESC columns.
+    """
+    hit = _layout_cache.get(table)
+    if hit is not None:
+        return hit
+    rows = await conn.fetch("""
+        SELECT ic.relname AS name, i.indkey::int2[] AS keys, i.indnkeyatts AS nkeys,
+               i.indcollation::oid[] AS colls, i.indoption::int2[] AS opts,
+               pg_get_expr(i.indpred, i.indrelid) AS pred,
+               i.indexprs IS NOT NULL AS expr
+        FROM pg_index i
+        JOIN pg_class ic ON ic.oid = i.indexrelid
+        JOIN pg_am am ON am.oid = ic.relam
+        WHERE i.indrelid = to_regclass($1) AND am.amname = 'btree'
+          AND i.indisvalid AND i.indisready
+        ORDER BY i.indexrelid""", table)
+    atts = {r["attnum"]: (r["attname"], r["attcollation"]) for r in await conn.fetch(
+        "SELECT attnum, attname, attcollation FROM pg_attribute "
+        "WHERE attrelid = to_regclass($1) AND attnum > 0 AND NOT attisdropped", table)}
+    collname = {r["oid"]: r["collname"] for r in await conn.fetch(
+        "SELECT oid, collname FROM pg_collation")}
+    out: List[dict] = []
+    for r in rows:
+        keys = list(r["keys"])[:r["nkeys"]]
+        if r["expr"] or not keys or any(k == 0 or k not in atts for k in keys):
+            continue
+        desc = {bool(o & 1) for o in list(r["opts"])[:r["nkeys"]]}
+        if len(desc) != 1:
+            continue
+        cols = []
+        for k, coll in zip(keys, list(r["colls"])[:r["nkeys"]]):
+            name, att_coll = atts[k]
+            cols.append((name, collname.get(coll) if coll and coll != att_coll else None))
+        out.append({"name": r["name"], "cols": cols, "desc": desc.pop(), "pred": r["pred"]})
+    _layout_cache[table] = out
+    return out
+
+
+async def generated_columns(conn, table: str) -> Dict[str, str]:
+    """`{column: expression}` for `table`'s stored generated columns."""
+    hit = _generated_cache.get(table)
+    if hit is not None:
+        return hit
+    out = {r["attname"]: r["expr"] for r in await conn.fetch(
+        "SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) AS expr "
+        "FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+        "WHERE a.attrelid = to_regclass($1) AND a.attgenerated = 's'", table)}
+    _generated_cache[table] = out
+    return out
+
+
+async def warm_derived(db_impl, conn, table: str, select_sql: str, args: Sequence,
+                       insert_cols: str) -> Optional[dict]:
+    """Warm `table`'s btree leaves for the rows `select_sql` derives. Never raises.
+
+    `select_sql` / `args` / `insert_cols`: exactly what the sync is about to
+    `INSERT INTO table (insert_cols) select_sql`. The SELECT runs here first, on
+    the write's connection (it must see the write's uncommitted rows), inside a
+    savepoint so a failure cannot abort the write. Its rows go to the prefetch
+    pool, one ordered probe per index, all at once.
+    """
+    if not (ENABLED and DERIVED and POOL_SIZE > 0):
+        return None
+    t0 = time.monotonic()
+    try:
+        pool = await db_impl.write_prefetch_pool(POOL_SIZE, TIMEOUT_S)
+        if pool is None:
+            return None
+        layouts = await btree_layouts(conn, table)
+        generated = await generated_columns(conn, table)
+        names = [c.strip() for c in insert_cols.split(",")]
+        usable = [lay for lay in layouts
+                  if all(c in names or c in generated for c, _ in lay["cols"])]
+        if not usable:
+            return None
+        need = sorted({c for lay in usable for c, _ in lay["cols"]})
+        exprs = ", ".join(c if c in names else f"{generated[c]} AS {c}" for c in need)
+        wrapped = (f"SELECT row_to_json(s)::text FROM (SELECT {exprs} FROM ({select_sql}) "
+                   f"AS r({', '.join(names)})) s")
+        async with conn.transaction():          # a savepoint inside the write
+            # A custom plan, as `_forced` gives the syncs: the right plan
+            # depends on the arrays' sizes, and a pooled connection's cached
+            # generic plan for this text would not.
+            await conn.execute("SET LOCAL plan_cache_mode = force_custom_plan")
+            rows = [r[0] for r in await conn.fetch(wrapped, *args)]
+        if not rows:
+            return {"ms": round((time.monotonic() - t0) * 1000), "rows": 0, "probes": 0}
+        parts = max(1, POOL_SIZE // 2)
+        step = max(1, -(-len(rows) // parts))
+        source = f"json_populate_recordset(NULL::{table}, $1::json) AS k"
+        jobs = []
+        for lay in usable:
+            sql = ordered_probe_sql(table, lay, source)
+            for i in range(0, len(rows), step):
+                jobs.append((sql, ["[" + ",".join(rows[i:i + step]) + "]"]))
+        await asyncio.wait_for(_run_jobs(pool, jobs, TIMEOUT_S), TIMEOUT_S)
+        return {"ms": round((time.monotonic() - t0) * 1000), "rows": len(rows),
+                "probes": len(jobs), "indexes": len(usable)}
+    except Exception as exc:  # best effort: the INSERT runs as it would have
+        from ...utils.exception_detail import describe_exception
+        logger.info("derived-table prefetch skipped for %s after %.0f ms: %s", table,
+                    (time.monotonic() - t0) * 1000, describe_exception(exc))
+        return None
+
+
+class DerivedWarmer:
+    """`warm_derived` bound to one write; collects a summary for its log line.
+
+    The bulk write creates one when its prefetch would run (same gate) and
+    passes it to the syncs; a sync given None derives exactly as before.
+    """
+
+    def __init__(self, db_impl, space_id: str):
+        from .space_names import space_prefix
+        self._db = db_impl
+        self._prefix = space_prefix(space_id) + "_"
+        self.done: List[Tuple[str, dict]] = []
+
+    async def __call__(self, conn, table, select_sql, args, insert_cols) -> None:
+        out = await warm_derived(self._db, conn, table, select_sql, args, insert_cols)
+        if out:
+            self.done.append((table, out))
+
+    def summary(self) -> str:
+        return ", ".join(f"{t.removeprefix(self._prefix)}={o['rows']} rows/"
+                         f"{o['probes']} probes/{o['ms']} ms" for t, o in self.done)
+
+
+def derived_warmer(db_impl, space_id: str, n_quads: int) -> Optional[DerivedWarmer]:
+    """A warmer for a write of `n_quads`, or None below the prefetch's gate."""
+    if not (ENABLED and DERIVED and POOL_SIZE > 0) or n_quads < MIN_QUADS:
+        return None
+    return DerivedWarmer(db_impl, space_id)

@@ -256,7 +256,8 @@ async def _forced(conn, sql, *args):
 
 async def sync_frame_slot_after_edge_insert(conn, space_id: str,
                                             touched_uuids: List[uuid.UUID],
-                                            frames: Optional[List[uuid.UUID]] = None) -> int:
+                                            frames: Optional[List[uuid.UUID]] = None,
+                                            warm=None) -> int:
     """Re-derive `frame_slot` rows for every frame a write touched.
 
     A frame is affected if the write touched the frame, one of its slots, or the
@@ -276,6 +277,10 @@ async def sync_frame_slot_after_edge_insert(conn, space_id: str,
     passes it only when every touched subject is new to the space: no stored
     edge can then name one, so the owners are the sources of the edge rows the
     write itself just inserted.
+
+    `warm`: the bulk write's `write_prefetch.DerivedWarmer`, which warms the
+    table's index leaves for the rows each INSERT is about to write. None
+    derives exactly as before.
     """
     if not touched_uuids:
         return 0
@@ -309,9 +314,7 @@ async def sync_frame_slot_after_edge_insert(conn, space_id: str,
         # an index probe per frame. Same rows: the subquery's result IS this set.
         if not frames_chunk:
             continue
-        result = await _forced(conn, f"""
-            INSERT INTO {t_fs} (frame_uuid, slot_uuid, role_uuid, entity_uuid,
-                                context_uuid, frame_type_uuid)
+        sel = f"""
             SELECT DISTINCT ON (emv.source_node_uuid, emv.dest_node_uuid, emv.context_uuid)
                 emv.source_node_uuid, emv.dest_node_uuid, st.object_uuid,
                 sv.object_uuid, emv.context_uuid, vt.object_uuid
@@ -324,12 +327,19 @@ async def sync_frame_slot_after_edge_insert(conn, space_id: str,
               ON vt.subject_uuid = emv.source_node_uuid
              AND vt.context_uuid = emv.context_uuid
              AND vt.predicate_uuid = $3
-            WHERE emv.source_node_uuid = ANY($4::uuid[])
+            WHERE emv.source_node_uuid = ANY($4::uuid[])"""
+        args = (_SLOT_TYPE_UUID, _SLOT_VALUE_UUID, _VITALTYPE_UUID, frames_chunk)
+        cols = "frame_uuid, slot_uuid, role_uuid, entity_uuid, context_uuid, frame_type_uuid"
+        if warm is not None:
+            await warm(conn, t_fs, sel, args, cols)
+        result = await _forced(conn, f"""
+            INSERT INTO {t_fs} ({cols})
+            {sel}
             ON CONFLICT (frame_uuid, slot_uuid, context_uuid) DO UPDATE
                SET role_uuid       = EXCLUDED.role_uuid,
                    entity_uuid     = EXCLUDED.entity_uuid,
                    frame_type_uuid = EXCLUDED.frame_type_uuid
-        """, _SLOT_TYPE_UUID, _SLOT_VALUE_UUID, _VITALTYPE_UUID, frames_chunk)
+        """, *args)
         n += int(result.split()[-1]) if result else 0
     if n:
         logger.debug("sync_frame_slot_after_edge_insert(%s): %d row(s)", space_id, n)

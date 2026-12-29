@@ -473,6 +473,7 @@ async def sync_entity_slot_sort_after_edge_insert(
     conn, space_id: str, touched_uuids: List[uuid.UUID],
     new_subjects: Optional[set] = None,
     new_edges: Optional[List[tuple]] = None,
+    warm=None,
 ) -> int:
     """After edge rows are inserted, derive the rows the write created.
 
@@ -483,6 +484,9 @@ async def sync_entity_slot_sort_after_edge_insert(
     touched uuid is new to the space, with the edge rows it built from its own
     quads (`sync_edge_table.edge_rows_from_quads`). The delete and the roots
     then come from `_new_subjects_delete_and_roots` instead of probes.
+
+    `warm`: the bulk write's `write_prefetch.DerivedWarmer` (index leaves for
+    the rows the INSERT is about to write). None derives exactly as before.
     """
     if not touched_uuids:
         return 0
@@ -524,9 +528,11 @@ async def sync_entity_slot_sort_after_edge_insert(
         # derive nothing. The delete above still stands, which is correct:
         # rows that referenced these subjects are gone.
         return 0
+    sel = _select_rows(space_id, where, seed_param='$9')
+    if warm is not None:
+        await warm(conn, t, sel, (*args, touched_uuids, roots), _INSERT_COLS)
     result = await conn.execute(
-        f"INSERT INTO {t} ({_INSERT_COLS}) "
-        f"{_select_rows(space_id, where, seed_param='$9')} {_ON_CONFLICT}",
+        f"INSERT INTO {t} ({_INSERT_COLS}) {sel} {_ON_CONFLICT}",
         *args, touched_uuids, roots)
     inserted = int(result.split()[-1]) if result else 0
     if inserted:

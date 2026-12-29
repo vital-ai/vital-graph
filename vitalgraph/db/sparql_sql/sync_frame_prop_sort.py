@@ -298,6 +298,7 @@ async def sync_frame_prop_sort_after_change(
     conn, space_id: str, subject_uuids: List[uuid.UUID],
     context_uuid: Optional[uuid.UUID] = None,
     new_subjects: Optional[set] = None,
+    warm=None,
 ) -> int:
     """Drop and re-derive for touched frames. Runs AFTER the quads move.
 
@@ -330,6 +331,10 @@ async def sync_frame_prop_sort_after_change(
         await conn.execute(
             f"DELETE FROM {t} WHERE frame_uuid = ANY($1)", doomed)
     sel = _select_rows(space_id, "q.subject_uuid = ANY($9)", seed_param="$9")
+    if warm is not None:
+        # The bulk write's `write_prefetch.DerivedWarmer`: index leaves for the
+        # rows this INSERT is about to write.
+        await warm(conn, t, sel, (*_args(), subject_uuids), _INSERT_COLS)
     result = await conn.execute(
         f"INSERT INTO {t} ({_INSERT_COLS}) {sel} {_ON_CONFLICT}",
         *_args(), subject_uuids)
