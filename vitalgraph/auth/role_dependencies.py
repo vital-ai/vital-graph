@@ -106,7 +106,8 @@ def require_system_space_write(current_user: Dict, space_id: str) -> None:
     """Raise 403 if a non-admin user tries to write to a system space.
 
     System spaces (e.g. sp_kg_types) are admin-only for writes.
-    Must be called **before** require_space_write for system spaces.
+    `require_space_write` calls this itself (`issues/363`); a route that calls
+    both does the check twice, harmlessly.
 
     Args:
         current_user: Authenticated user dict.
@@ -137,7 +138,12 @@ def require_space_write(current_user: Dict, space_id: str) -> None:
 
     Raises:
         HTTPException 403 if write access is denied.
+
+    A system space (`PROTECTED_SPACES`, e.g. sp_kg_types) needs admin, here, so
+    every write route has the check: the SPARQL and triples routes called only
+    this and let a wildcard `rw` grant write the global types (`issues/363`).
     """
+    require_system_space_write(current_user, space_id)
     access = get_space_access(current_user, space_id)
     if access != 'rw':
         emit_audit_event("auth.access.denied",

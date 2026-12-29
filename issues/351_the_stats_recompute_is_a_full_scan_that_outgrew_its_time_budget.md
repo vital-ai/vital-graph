@@ -1,6 +1,6 @@
 # 351 — The stats recompute is a full scan that outgrew its time budget
 
-## Status: FIXED 2026-12-28 in the plan (confirmed against a deployment's own plan with `EXPLAIN`), unit- and integration-tested on the vg test stack; the timing at full scale is NOT yet measured. Also fixed: the cancelled run's hidden error, and a timed-out run is backed off.
+## Status: FIXED 2026-12-28 in the plan (confirmed against a deployment's own plan with `EXPLAIN`), unit- and integration-tested on the vg test stack; timed on a 14.4M-quad space (no slower; that space's sort never spilled, so the gain is not shown there); a timing on a space large enough to spill is NOT yet done. Also fixed: the cancelled run's hidden error, and a timed-out run is backed off.
 
 ## What
 
@@ -94,11 +94,23 @@ Tests:
 - `tests/unit/test_stats_recompute_backs_off_after_a_timeout.py`.
 - `tests/integration/test_stats_recompute.py`: all 13 pass.
 
-**Still to do:** measure a recompute at full scale (the `vgdata_uw_prodshape2`
-volume) before and after, with `EXPLAIN (ANALYZE, BUFFERS)`, for wall time
-and temp blocks written. Not run yet: the host had no free memory. If the
-window's Incremental Sort or the scan itself is still too slow at full scale,
-the next lever is not rescanning the whole table every hour (Options below).
+**Measured 2026-12-28** on the scratch EC2 stack (`scripts/scratch_stack.sh`,
+r8g.2xlarge, `vgtest_core`, `shared_buffers` 8GB, 2 workers per gather), the
+pair aggregate on `uw_prodshape2` (14.4M quads) with `EXPLAIN (ANALYZE,
+BUFFERS)`, one warm-up then old and new alternating, 5 runs each:
+
+| SQL | min / med / max | temp written | window sort |
+|---|---|---|---|
+| old (predicate, object, context) | 2.3 / 2.3 / 2.3 s | 0 | Sort, quicksort in memory (~31 MB) |
+| new (index order) | 2.2 / 2.2 / 2.2 s | 0 | Incremental Sort |
+
+The new SQL is no slower, and its plan has no full sort. At this size, though,
+the old plan's sort fits in `work_mem`. So this space cannot show the gain on
+a space whose group count makes that sort spill. **Still to do:** a timing on
+a space large enough that the old plan spills. No such dataset is in the
+scratch snapshots yet: `push-snapshot` one, e.g. the 74M-quad lead space. If
+the scan itself is then too slow, the next lever is not rescanning the whole
+table every hour (Options below).
 
 ## What is already known (from the code)
 

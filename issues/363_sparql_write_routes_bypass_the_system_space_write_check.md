@@ -1,6 +1,30 @@
 # 363 — SPARQL write routes bypass the system-space write check
 
-## Status: OPEN 2026-12-21 (found 2026-12-19 by code reading; re-checked by code reading 2026-12-21, not live-tested)
+## Status: FIXED 2026-12-28 (option 2: the check is inside `require_space_write`), unit-tested through the real routers; not yet live-tested on a stack
+
+## Fix (2026-12-28)
+
+`require_space_write` (`vitalgraph/auth/role_dependencies.py`) now calls
+`require_system_space_write` first. Every route that checks write access,
+the ten SPARQL write routes and both `/triples` write routes included, refuses
+a non-admin write to a `PROTECTED_SPACES` space with 403 before any work. The
+routes that already called both checks run it twice, harmlessly. No non-admin
+write to `sp_kg_types` was legitimate: the kgtypes, kgprototypes and objects
+routes already refused one.
+
+Test: `tests/unit/api/test_system_space_write_routes.py` (49 cases). It mounts
+the real SPARQL update/insert/delete/graph and triples routers with a fake
+login and a mock space manager. For all 12 write routes:
+- a wildcard `{'*': 'rw'}` user and a user granted `sp_kg_types: rw` get 403
+  on `sp_kg_types`, and the space manager is never touched;
+- the wildcard user still reaches the space manager on an ordinary space;
+- an admin passes the check on `sp_kg_types`.
+
+With the new call removed, 25 of the 49 fail (every refusal case and the
+direct check).
+
+Still to do: the live API test described under Tests below, on the vg test
+stack.
 
 ## What
 
