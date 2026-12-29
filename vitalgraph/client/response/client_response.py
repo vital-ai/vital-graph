@@ -872,6 +872,10 @@ class KGTypeSearchSetupResponse(VitalGraphResponse):
     mappings_expected: int = Field(2, description="kgtype search mappings a ready space has")
     ready: bool = Field(False, description="All parts present")
     documentation: bool = Field(False, description="Types' linked documentation is in their search text")
+    field_weights: Optional[bool] = Field(
+        None, description="The type mappings have FTS field weights. False: set up before field weighting "
+                          "(0.0.51 or earlier); POST applies the defaults. None: the server does not report "
+                          "it, or its database lacks the weight column")
     queued_subjects: int = Field(0, description="Existing KG type objects queued for indexing (POST)")
 
 

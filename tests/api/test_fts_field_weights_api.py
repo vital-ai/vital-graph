@@ -177,3 +177,37 @@ async def test_setup_again_keeps_operator_weights(vg_client, weighted_types):
     space_id = weighted_types["space_id"]
     r = await vg_client.kgtypes.setup_search(space_id)
     assert r.status == OperationStatus.ALREADY_EXISTS, r.message
+
+
+async def test_the_setup_status_reports_whether_the_weights_are_set(vg_client, weighted_types):
+    """`field_weights` lets a check spot a space set up before field weighting.
+
+    A space set up on 0.0.51 has kgtype mappings with no weight on any
+    property; it is ready (search works, unweighted) but POST would still
+    apply the defaults. Clearing every weight reproduces that space."""
+    space_id = weighted_types["space_id"]
+    st = await vg_client.kgtypes.get_search_setup(space_id)
+    assert st.ready and st.field_weights is True, st
+
+    props = await _kgtype_properties(vg_client, space_id)
+    weighted = [p for p in props.values() if p.weight]
+    assert weighted
+    try:
+        for p in weighted:
+            r = await vg_client.search_mappings.set_property_weight(space_id, p.mapping_id, p.property_id, None)
+            assert r.status == OperationStatus.UPDATED, r.message
+        st = await vg_client.kgtypes.get_search_setup(space_id)
+        assert st.ready is True and st.field_weights is False, st
+
+        r = await vg_client.kgtypes.setup_search(space_id)
+        assert r.status == OperationStatus.UPDATED, r.message
+        assert "default full-text field weights set" in r.message.lower(), r.message
+        assert r.field_weights is True
+        props = await _kgtype_properties(vg_client, space_id)
+        assert props[(None, NAME)].weight == "A" and props[(None, DESC)].weight == "B"
+        st = await vg_client.kgtypes.get_search_setup(space_id)
+        assert st.field_weights is True
+    finally:
+        for p in weighted:                      # the defaults, whatever happened above
+            await vg_client.search_mappings.set_property_weight(space_id, p.mapping_id, p.property_id,
+                                                                p.weight)

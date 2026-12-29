@@ -195,4 +195,9 @@ class KGTypeSearchSetupResponse(ResultStatus):
     mappings_expected: int = 2
     ready: bool = False
     documentation: bool = Field(False, description="Types' linked documentation is in their search text")
+    field_weights: Optional[bool] = Field(
+        None, description="The type mappings have FTS field weights (the defaults, or an operator's). "
+                          "False: set up before field weighting (0.0.51 or earlier); POST applies the "
+                          "default weights and re-indexes the types. None: the database lacks the "
+                          "weight column (migrate_fts_field_weights not run)")
     queued_subjects: int = Field(0, description="Existing KG type objects queued for indexing (POST)")

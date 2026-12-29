@@ -775,7 +775,7 @@ class KGTypesEndpoint(BaseEndpoint):
             response = await self._make_authenticated_request(method, url, params=params)
             data = response.json()
             fields = ("space_id", "vector_index", "fts_index", "mappings", "mappings_expected",
-                      "ready", "documentation", "queued_subjects")
+                      "ready", "documentation", "field_weights", "queued_subjects")
             return build_success_response(
                 KGTypeSearchSetupResponse, status_code=200, status=data.get("status"),
                 message=data.get("message", ""), **{k: data[k] for k in fields if k in data})

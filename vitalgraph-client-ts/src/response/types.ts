@@ -472,6 +472,13 @@ export interface KGTypeSearchSetupResponse extends VitalGraphResponse {
   ready: boolean;
   /** Types' linked documentation (KGDocument via Edge_hasKGEdge) is in their search text. */
   documentation: boolean;
+  /**
+   * The type mappings have FTS field weights (the defaults, or an operator's).
+   * false: set up before field weighting (0.0.51 or earlier); POST applies the
+   * default weights and re-indexes the types. null: the database lacks the
+   * weight column (migrate_fts_field_weights not run).
+   */
+  field_weights?: boolean | null;
   /** Existing KG type objects queued for indexing (setup only). */
   queued_subjects: number;
 }

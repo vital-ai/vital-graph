@@ -366,6 +366,32 @@ EXPECTED_MAPPINGS = len(REQUIRED_MAPPINGS)
 _RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
 
 
+async def _field_weights_state(conn, space_id: str) -> Optional[bool]:
+    """Whether the kgtype mappings have FTS field weights: False when POST
+    search-setup would still apply `DEFAULT_WEIGHTS` (a space set up before
+    field weighting, 0.0.51 or earlier), True when it would not (the defaults,
+    or weights an operator set), None when the database has no `weight` column
+    (`migrate_fts_field_weights` not run). Mirrors `_ensure_default_weights`."""
+    from vitalgraph.db.sparql_sql.fts_weights import WEIGHT_COLUMN, has_column
+    p = space_prefix(space_id)
+    if not await has_column(conn, f"{p}_search_mapping_property", WEIGHT_COLUMN):
+        return None
+    total, unweighted = await conn.fetchrow(
+        f"""
+        SELECT count(*),
+               count(*) FILTER (
+                 WHERE EXISTS (SELECT 1 FROM {p}_search_mapping_property mp
+                               WHERE mp.mapping_id = m.mapping_id AND mp.property_role = 'include'
+                                 AND mp.property_uri = ANY($2::text[]))
+                   AND NOT EXISTS (SELECT 1 FROM {p}_search_mapping_property x
+                                   WHERE x.mapping_id = m.mapping_id AND x.weight IS NOT NULL))
+        FROM {p}_search_mapping m
+        WHERE m.mapping_type = 'kgtype' AND m.index_name = $1
+        """,
+        KGTYPE_INDEX_NAME, list(DEFAULT_WEIGHTS))
+    return total > 0 and unweighted == 0        # no mappings: not set up, so not weighted
+
+
 async def kgtype_search_status(conn, space_id: str) -> dict:
     """Which parts of KG type search the space has. `ready` = all of them."""
     p = space_prefix(space_id)
@@ -385,6 +411,7 @@ async def kgtype_search_status(conn, space_id: str) -> dict:
     fts_index = bool(fts_row) and fts_table
     n_maps, with_doc = await _documentation_state(conn, space_id)
     return {
+        "field_weights": await _field_weights_state(conn, space_id),
         "vector_index": vector_index,
         "fts_index": fts_index,
         "mappings": int(mappings),
