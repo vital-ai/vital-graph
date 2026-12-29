@@ -1,6 +1,6 @@
 # 363 — SPARQL write routes bypass the system-space write check
 
-## Status: FIXED 2026-12-28 (option 2: the check is inside `require_space_write`), unit-tested through the real routers; not yet live-tested on a stack
+## Status: FIXED 2026-12-28 (option 2: the check is inside `require_space_write`), unit-tested through the real routers and VERIFIED live on the vg test stack
 
 ## Fix (2026-12-28)
 
@@ -23,8 +23,20 @@ login and a mock space manager. For all 12 write routes:
 With the new call removed, 25 of the 49 fail (every refusal case and the
 direct check).
 
-Still to do: the live API test described under Tests below, on the vg test
-stack.
+Live: `tests/api/test_system_space_write_api.py` (13 cases), run on the vg
+test stack built from the working tree on a scratch EC2 instance
+(`scripts/scratch_stack.sh`, `vgtest_core`), inside the app container. A real
+`user`-role login granted `sp_kg_types: rw` sends a harmless write (an
+`INSERT DATA` into, or a graph operation on, a fresh probe graph) through each
+of the 12 write routes: all 403, and the probe graph stays empty, read as
+admin. The same login still writes its own space. **13 passed.** Negative
+control on the same stack: with the new call removed from the installed module
+and the app restarted, 12 of the 13 fail (every refusal case); restored, 13
+pass.
+
+A `'*'` grant cannot be stored through the users API (`user_space_access`
+references `space`); it arrives only in login claims, so it is covered by the
+unit test. A direct grant takes the same `require_space_write` path.
 
 ## What
 
