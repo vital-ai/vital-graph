@@ -16,10 +16,15 @@ FETCH is two SPARQL queries, every pattern inside `GRAPH <g>`:
   1. `subjects_query`: every object of the prototypes at every level (entity
      prototype, frame edges, frame prototypes, slot edges, slot prototypes, and
      the types they reference), as URIs only;
-  2. `triples_query`: all triples of those subjects (`VALUES ?s`). Types that live in another
-space (a per-account prototype using a global slot type) simply are not found
-in this graph: the view then carries the type's URI only, and the caller
-resolves it elsewhere.
+  2. `triples_query`: all triples of those subjects (`VALUES ?s`).
+
+GLOBAL TYPES. A type not found in the prototype's graph (a per-account
+prototype using a global slot type) is looked up once more in the global types
+graph (`sp_kg_types`, `SP_KG_TYPES_GRAPH`), for anyone who can read the
+prototype: the global types are shared definitions. A type resolved there
+carries `space_id` / `graph_id` naming it, counts towards `arity`, and is not
+added to `results` (those are the prototype graph's own objects). A type found
+in neither stays `{uri, resolved: false}`.
 
 ASSEMBLY is a pure function of the fetched triples (`assemble_*`), so it is
 unit-tested without a database.
@@ -322,8 +327,9 @@ def assemble_frame_prototype(idx: BySubject, frame_proto_uri: str) -> Dict[str, 
         "version": _one(fp, VERSION),
         "notes": _one(fp, DESCRIPTION),
         "frame_type": _type_view(idx, _one(fp, HAS_FRAME_TYPE), "frame"),
-        # Entity-valued slots whose slot type resolved here; a slot type held
-        # elsewhere (another space) is not counted, and `arity_complete` says so.
+        # Entity-valued slots whose slot type resolved (here or in the global
+        # types graph); an unresolved one is not counted, and `arity_complete`
+        # says so.
         "arity": arity,
         "arity_complete": all((s["slot_type"] or {}).get("resolved") for s in slots),
         "slots": slots,
@@ -410,6 +416,34 @@ JOIN {term} p ON p.term_uuid = q.predicate_uuid
 JOIN {term} o ON o.term_uuid = q.object_uuid
 LEFT JOIN {datatype} dt ON dt.datatype_id = o.datatype_id
 WHERE q.context_uuid = $1 AND q.subject_uuid = ANY($2::uuid[])"""
+
+
+TYPE_PROPS = (HAS_ENTITY_TYPE, HAS_FRAME_TYPE, HAS_SLOT_TYPE)
+
+
+def unresolved_type_uris(idx: BySubject) -> List[str]:
+    """Types referenced by the fetched objects but not among them."""
+    refs = {str(v) for props in idx.values() for p in TYPE_PROPS for v in props.get(p, [])}
+    return sorted(refs - set(idx))
+
+
+def mark_global_types(view: Dict[str, Any], global_uris: set, space_id: str, graph_id: str) -> None:
+    """Name the space and graph of every type view resolved from the global graph."""
+    def mark(t):
+        if t and t.get("uri") in global_uris:
+            t["space_id"], t["graph_id"] = space_id, graph_id
+
+    def frame(f):
+        mark(f.get("frame_type"))
+        for s in f.get("slots", []):
+            mark(s.get("slot_type"))
+
+    mark(view.get("entity_type"))
+    if "frames" in view:
+        for f in view["frames"]:
+            frame(f)
+    else:
+        frame(view)
 
 
 def _uid(uri: str):
@@ -524,11 +558,51 @@ class KGPrototypesReadImpl:
                 triples += await fetch_triples([_uid(u) for u in sorted(types)])
         return triples
 
+    async def fetch_subjects(self, backend, space_id: str, graph_id: str,
+                             subjects: Sequence[str]) -> Triples:
+        """All triples of `subjects` in one graph."""
+        subjects = sorted(set(subjects))
+        if not subjects:
+            return []
+        pool, t = self._sql_context(backend, space_id)
+        if pool is not None:
+            sql = _TRIPLES_SQL.format(quad=t["rdf_quad"], term=t["term"], datatype=t["datatype"])
+            g, ids = _uid(graph_id), [_uid(u) for u in subjects]
+            out: Triples = []
+            async with pool.acquire() as conn:
+                for i in range(0, len(ids), 1000):
+                    out += [_row_to_triple(r) for r in await conn.fetch(sql, g, ids[i:i + 1000])]
+            return out
+        out = []
+        for i in range(0, len(subjects), 500):
+            out += await self._triples(backend, space_id, triples_query(graph_id, subjects[i:i + 500]))
+        return out
+
+    async def _global_types(self, global_backend, space_id: str, graph_id: str,
+                            missing: Sequence[str]) -> Tuple[Any, BySubject]:
+        """(backend, index) of the `missing` types found in the global types graph."""
+        from vitalgraph.constants import SP_KG_TYPES, SP_KG_TYPES_GRAPH
+        if not missing or global_backend is None or (space_id, graph_id) == (SP_KG_TYPES, SP_KG_TYPES_GRAPH):
+            return None, {}
+        try:
+            gb = await global_backend()
+            if gb is None:
+                return None, {}
+            return gb, index_by_subject(await self.fetch_subjects(gb, SP_KG_TYPES, SP_KG_TYPES_GRAPH, missing))
+        except Exception as e:      # the read still answers; those types stay unresolved
+            self.logger.warning("global type lookup for %d type(s) failed: %s", len(missing), e)
+            return None, {}
+
     async def fetch(self, backend, space_id: str, graph_id: str, kind: str,
-                    uris: Sequence[str], include_documentation: bool = False
-                    ) -> Tuple[List[Dict[str, Any]], Triples]:
+                    uris: Sequence[str], include_documentation: bool = False,
+                    global_backend=None) -> Tuple[List[Dict[str, Any]], Triples]:
         """Views (in the order of `uris`, missing ones omitted) and the triples
-        of every object they were built from."""
+        of every object they were built from.
+
+        `global_backend`: an async callable returning the `sp_kg_types` backend,
+        called only when a referenced type is not in this graph; types found
+        there resolve in the views (module docstring, GLOBAL TYPES)."""
+        from vitalgraph.constants import SP_KG_TYPES, SP_KG_TYPES_GRAPH
         uris = list(dict.fromkeys(uris))
         if not uris:
             return [], []
@@ -543,6 +617,10 @@ class KGPrototypesReadImpl:
             for i in range(0, len(subjects), 500):
                 triples += await self._triples(backend, space_id, triples_query(graph_id, subjects[i:i + 500]))
         idx = index_by_subject(triples)
+        local = set(idx)
+        gb, global_idx = await self._global_types(global_backend, space_id, graph_id,
+                                                  unresolved_type_uris(idx))
+        idx.update(global_idx)
         want_class = ENTITY_PROTO if kind == "entity" else FRAME_PROTO
         views = []
         for u in uris:
@@ -550,19 +628,28 @@ class KGPrototypesReadImpl:
                 continue
             views.append(assemble_entity_prototype(idx, u) if kind == "entity"
                          else assemble_frame_prototype(idx, u))
+            if global_idx:
+                mark_global_types(views[-1], set(global_idx), SP_KG_TYPES, SP_KG_TYPES_GRAPH)
         if include_documentation and views:
             type_uris = sorted({(v.get("entity_type") or v.get("frame_type") or {}).get("uri")
                                 for v in views} - {None})
             docs = {}
-            if type_uris:
-                rows = await self._select(backend, space_id, documentation_query(graph_id, type_uris))
+            here = [u for u in type_uris if u not in global_idx]
+            if here:
+                rows = await self._select(backend, space_id, documentation_query(graph_id, here))
                 docs = {r["t"]["value"]: r["content"]["value"] for r in rows if "t" in r and "content" in r}
+            there = [u for u in type_uris if u in global_idx]
+            if there and gb is not None:
+                rows = await self._select(gb, SP_KG_TYPES, documentation_query(SP_KG_TYPES_GRAPH, there))
+                docs.update({r["t"]["value"]: r["content"]["value"]
+                             for r in rows if "t" in r and "content" in r})
             for v in views:
                 t = (v.get("entity_type") or v.get("frame_type") or {}).get("uri")
                 v["documentation"] = docs.get(t)
+        # `results` is this graph's own objects: a global type is in the view, not here.
         keep = set()
         for v in views:
-            keep.update(prototype_subjects(idx, v))
+            keep.update(s for s in prototype_subjects(idx, v) if s in local)
         return views, [t for t in triples if str(t[0]) in keep]
 
     async def search(self, backend, space_id: str, graph_id: str, kind: str, text: str,

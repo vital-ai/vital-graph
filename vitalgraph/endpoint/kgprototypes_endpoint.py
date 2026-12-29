@@ -59,6 +59,13 @@ class KGPrototypesEndpoint:
         from .kgtypes_endpoint import KGTypesEndpoint
         return KGTypesEndpoint._types_graph(space_id)
 
+    async def _global_types_backend(self):
+        """The `sp_kg_types` backend, for types a prototype references but its
+        graph does not hold. No access check: the global types are shared
+        definitions, resolved for anyone who can read the prototype."""
+        from vitalgraph.constants import SP_KG_TYPES
+        return await self._backend(SP_KG_TYPES)
+
     async def _backend(self, space_id: str):
         record = await self.space_manager.get_space_or_load(space_id)
         if not record:
@@ -305,7 +312,8 @@ class KGPrototypesEndpoint:
             views = []
             if include_prototypes and hits:
                 views, _ = await self.reader.fetch(backend, space_id, graph_id, kind,
-                                                   [h["prototype_uri"] for h in hits])
+                                                   [h["prototype_uri"] for h in hits],
+                                                   global_backend=self._global_types_backend)
             return KGPrototypeSearchResponse(
                 status=OperationStatus.FOUND if hits else OperationStatus.EMPTY,
                 hits=[KGPrototypeSearchHit(**h) for h in hits], prototypes=views, **note, **base)
@@ -358,7 +366,8 @@ class KGPrototypesEndpoint:
             if type_uri:
                 uris = await self.reader.resolve_by_type(backend, space_id, graph_id, kind, _split(type_uri))
             views, triples = await self.reader.fetch(backend, space_id, graph_id, kind, uris,
-                                                     include_documentation=include_documentation)
+                                                     include_documentation=include_documentation,
+                                                     global_backend=self._global_types_backend)
             resp = await self._views_response(kind, space_id, graph_id, views,
                                               triples if include_results else [],
                                               [] if type_uri else uris)
@@ -386,7 +395,8 @@ class KGPrototypesEndpoint:
                                         graph_id=graph_id, message=f"Space {space_id} not found")
         try:
             uris, total = await self.reader.list(backend, space_id, graph_id, kind, page_size, offset)
-            views, triples = await self.reader.fetch(backend, space_id, graph_id, kind, uris)
+            views, triples = await self.reader.fetch(backend, space_id, graph_id, kind, uris,
+                                                     global_backend=self._global_types_backend)
             return await self._views_response(
                 kind, space_id, graph_id, views, triples if include_results else [], [],
                 total_count=total, page_size=page_size, offset=offset,

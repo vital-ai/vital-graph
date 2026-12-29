@@ -14,8 +14,10 @@ class KGPrototypesResponse(ResultStatus):
     `prototypes` is the derived, ordered view (frames by `hasListIndex`, slots
     by `hasKGSlotRoleSequence`, cardinality defaults applied: min 0, max null =
     unbounded, `arity` computed). `results` is the authoritative graph objects
-    as JSON quads. A referenced type held in another graph or space appears in
-    the view with its `uri` and `resolved: false`.
+    as JSON quads. A referenced type not in the graph is looked up in the global
+    types graph (`sp_kg_types`): found there, its view resolves and names that
+    `space_id` / `graph_id` (it is not in `results`); found nowhere, it appears
+    with its `uri` and `resolved: false`.
     """
     status: OperationStatus = Field(
         OperationStatus.FOUND, description="FOUND / EMPTY / NOT_FOUND / INVALID_REQUEST / QUERY_FAILED")
