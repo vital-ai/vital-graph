@@ -2,6 +2,139 @@
 
 Notable changes per release. Dates are the release date, not the first commit.
 
+## 0.0.53 — 2026-12-30
+
+14 commits since 0.0.52.
+
+**Large writes, round 2.** The write prefetch now also warms the edge table and
+the derived tables the write fills, and the trigram index's merge moved out of
+the write. On a 14.4M-quad space, cold, a decision-sized write (8,165 quads)
+went from ~11.3 s to ~6.1 s. The part after the prefetch went from ~7.4 s to
+~2.2 s.
+
+**Less maintenance load during writes.** The graph-registration check, the
+slot-sort gap check and the stats recompute read far less. The term table's
+trigram index covers literal values only, 1/70 to 1/120 of its former size
+on URI-heavy spaces.
+
+Also: every write route refuses a non-admin write to a system space (`363`); NUL
+text is refused with 422 on every route (`379`); prototype reads resolve global
+types; `field_weights` on KG type search setup.
+
+The TypeScript client 0.1.10 carries `field_weights`.
+
+**Before deploying, read §Per install: three steps, two of them after the
+server, and one check before it.**
+
+### Per install
+
+Run as the role that owns the tables (`vitalgraph_user` on production). Each
+step is idempotent and dry-run by default, and takes `--dsn`.
+
+0. **Before the deploy, check which logins write `sp_kg_types`** (`363`). A
+   non-admin login, including one with a wildcard `rw` grant, now gets 403 on
+   any write to a system space. Make it admin, or move its writes to an admin
+   login.
+1. `python scripts/migrate_trgm_pending_list_limit.py`, then `--apply`.
+   **Either side of the deploy; before is better.** Sets
+   `gin_pending_list_limit` (32 MB) on each space's trigram index. It is
+   catalog-only, but takes a brief ACCESS EXCLUSIVE lock on the index, so each
+   attempt uses a 2 s lock timeout and retries.
+2. `python scripts/migrate_drop_redundant_quad_indexes.py`, then `--apply`,
+   **after the new server is serving.** Drops `idx_{space}_edge_edge` (`381`),
+   which the edge primary key already covers. `DROP INDEX CONCURRENTLY`
+   (a plain `DROP INDEX` on a partitioned edge table), with both timeouts
+   disabled for the session. An older server would only log the index as
+   missing.
+3. `python scripts/migrate_trgm_literal_only.py`, then `--apply`, **after the
+   new server is serving** (`383`). Rebuilds each trigram index over literal
+   terms only:
+   - build the new index concurrently, drop the old one concurrently, rename;
+     text search keeps an index throughout;
+   - restartable after an interruption;
+   - an older server against the new index would scan the term table for some
+     text queries, hence the order.
+
+**No step** for the write-path changes, the maintenance changes or the fixes.
+
+### Changed — large writes
+
+- **The prefetch warms the edge table's indexes,** using edge rows computed
+  from the write's quads. Cold on the 14.4M-quad space: edge sync 1.8 s →
+  0.15 s.
+- **The derived-table syncs warm their own tables first.** Frame-slot,
+  entity-slot-sort and frame-prop-sort run their derivation SELECT, then probe
+  every index of the target table in parallel, then insert. Each probe is pinned
+  to the index it warms. Cold: the three syncs 3.2 s → 1.4 s.
+- **The trigram pending list is merged by maintenance, not by the write that
+  fills it.** The index carries a 32 MB pending-list limit and every cycle
+  merges the list. This removes a ~1 s merge from four large writes in five.
+- **The prop-sort syncs read by the write's subjects,** not a bitmap of the
+  space. **The slot-sort walk starts only from nodes that can start it.**
+  Together about 0.2 s off a decision write.
+- **`idx_{space}_edge_edge` is gone** (`381`): one less index write per edge,
+  about 3 MB less WAL per decision write. Every query that used it is served
+  by the edge primary key at the same cost.
+
+Settings, all optional (environment variables):
+
+| variable | default | |
+|---|---|---|
+| `VG_WRITE_PREFETCH_DERIVED` | on | `0` keeps only the quad and term probes |
+| `VG_TRGM_PENDING_LIST_LIMIT_KB` | 32768 | the trigram index's pending-list limit; `0` leaves the server default |
+| `VG_STATS_RECOMPUTE_MAX_PARALLEL_WORKERS` | 0 | parallel workers for the stats recompute; empty leaves the planner's setting |
+
+### Changed — maintenance
+
+- **The graph-registration check walks the context index,** one descent per
+  graph, instead of reading every quad (`382`): cold, 4.5 s → 4 ms on 14.4M
+  quads. It falls back to the old query while a bulk import has the index
+  dropped.
+- **The slot-sort gap check is set-based** (`380`): three index range reads
+  joined, instead of two probes per slot. Cold, 83 s → 1.7 s, same counts.
+- **The stats recompute runs without parallel workers** by default. Its
+  aggregates stream ordered index scans, so parallel workers added only merge
+  work. Cold: 61.7 → 50.2 s on 74.5M quads, same reads, one session instead of
+  three. It writes its keys in index order, so a parallel plan no longer sorts
+  every group twice. A recompute that times out backs off (1 h, doubling to
+  24 h) (`351`).
+- The analytics type distributions walk the distinct types instead of matching
+  every term's text. Same results.
+
+### Changed — behaviour a caller will see
+
+- **Text search over URI text is no longer indexed** (`383`). The trigram
+  index covers literal terms only: 296 MB → 2.4 MB on the 14.4M-quad space,
+  813 MB → 11 MB on the 74.5M one. A plain `CONTAINS` / `STRSTARTS` /
+  `STRENDS` / `REGEX` on a value is unchanged, and faster. On `STR(?x)`, the
+  only form that searches a URI's text, it is evaluated over the rows the rest
+  of the query produced, so it still finds URI matches. It is refused with an
+  error naming STR() when nothing else bounds the pattern and the term table has
+  over 1M rows.
+- **Every write route refuses a non-admin write to a system space**
+  (`sp_kg_types`) with 403 (`363`). The SPARQL update and `/triples` routes
+  used to check only that the login could write the space, which a wildcard
+  grant passed.
+- **NUL bytes and lone surrogates are refused with 422 on every route,** naming
+  the location (path, query, JSON or form body), before any route runs (`379`).
+  They used to reach PostgreSQL as a 500 on routes 0.0.52 had not covered.
+- **Prototype reads resolve types held in `sp_kg_types`' global types graph,**
+  for anyone who can read the prototype. Such a slot counts towards `arity`.
+
+### Added
+
+- `field_weights` on `GET` / `POST /api/graphs/kgtypes/search-setup`: `true`
+  when the type mappings have FTS field weights, `false` when POST would still
+  apply the defaults, `null` when the database lacks the weight column. Python
+  and TS clients.
+
+### Fixed
+
+- A REGEX using XPath class escapes (`\p{L}`, `\i`, `\c`) is matched under an
+  ICU collation, which no index on the term text serves. It was pushed down as a
+  full scan of the term table. It is now pushed with a required literal ANDed in
+  front, or not pushed at all (`383`).
+
 ## 0.0.52 — 2026-12-27
 
 7 commits since 0.0.51.
