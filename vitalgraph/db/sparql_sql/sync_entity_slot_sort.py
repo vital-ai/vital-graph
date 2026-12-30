@@ -469,6 +469,23 @@ async def _new_subjects_delete_and_roots(conn, space_id: str, touched_uuids,
     return list(reached)
 
 
+def _seedable_roots(roots, new_subjects, new_edges) -> list:
+    """The superset roots, less the new nodes that cannot start a walk.
+
+    A root only matters at the walk's first level, as the SOURCE of an
+    entity->frame edge (`fe.source_node_uuid = ANY(roots)`, probing
+    `idx_edge_type_src`). A node new to the space has no stored edge row, so the
+    only entity->frame edges it can be the source of are among the write's own
+    new edges. A new node that is not such a source is dropped: on a decision
+    write that is every slot, frame and edge uuid, around 1,100 probes for keys
+    that cannot exist and ~160-220 cold index reads, against the one entity that
+    can. Nodes that are not new keep the full superset (`_frame_roots`), since
+    their stored edges are not known here.
+    """
+    sources = {e[1] for e in new_edges if e[4] == _ENTITY_FRAME_EDGE}
+    return [r for r in roots if r not in new_subjects or r in sources]
+
+
 async def sync_entity_slot_sort_after_edge_insert(
     conn, space_id: str, touched_uuids: List[uuid.UUID],
     new_subjects: Optional[set] = None,
@@ -521,7 +538,9 @@ async def sync_entity_slot_sort_after_edge_insert(
               SELECT dest_node_uuid FROM {t_edge} WHERE edge_uuid = ANY($8)))
     """
     args = await _type_args(space_id)
-    if not all_new:
+    if all_new:
+        roots = _seedable_roots(roots, new_subjects, new_edges)
+    else:
         roots = await _frame_roots(conn, space_id, touched_uuids)
     if not roots:
         # Nothing in the graph reaches the touched set, so the walk would

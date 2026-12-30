@@ -11,7 +11,7 @@ import uuid
 from vitalgraph.db.sparql_sql.sync_edge_table import (
     _EDGE_DST_UUID, _EDGE_SRC_UUID, _VITALTYPE_UUID, edge_rows_from_quads)
 from vitalgraph.db.sparql_sql.sync_entity_slot_sort import (
-    MAX_FRAME_DEPTH, _climb_new_edges)
+    _ENTITY_FRAME_EDGE, _SLOT_EDGE, MAX_FRAME_DEPTH, _climb_new_edges, _seedable_roots)
 
 
 def _u(n):
@@ -77,3 +77,20 @@ def test_the_climb_terminates_on_a_cycle():
     a, b = _u(1), _u(2)
     edges = [(_u(10), a, b, G, None), (_u(11), b, a, G, None)]
     assert _climb_new_edges({a}, edges) == {a, b}
+
+
+def test_only_new_entity_frame_sources_seed_the_walk():
+    """A new node seeds the walk only as the source of a new entity->frame edge;
+    a node that is not new keeps its place whatever it is (its stored edges are
+    unknown here)."""
+    ent, frame, slot, ef, se, old = _u(10), _u(11), _u(12), _u(1), _u(2), _u(20)
+    new = {ent, frame, slot, ef, se}
+    edges = [(ef, ent, frame, G, _ENTITY_FRAME_EDGE), (se, frame, slot, G, _SLOT_EDGE)]
+    roots = [ent, frame, slot, ef, se, old]
+    assert _seedable_roots(roots, new, edges) == [ent, old]
+
+
+def test_an_entity_frame_edge_onto_an_old_frame_still_seeds_its_new_source():
+    ent, old_frame, ef = _u(10), _u(30), _u(1)
+    edges = [(ef, ent, old_frame, G, _ENTITY_FRAME_EDGE)]
+    assert _seedable_roots([ent, ef, old_frame], {ent, ef}, edges) == [ent, old_frame]
