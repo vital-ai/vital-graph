@@ -43,8 +43,8 @@ from .ir import (PlanV2, KIND_BGP, KIND_FILTER, KIND_EXTEND, KIND_JOIN,
                  KIND_LEFT_JOIN, KIND_UNION, KIND_MINUS)
 from .collect import _esc, _like_escape
 from .declines import Rule
-from .text_needle import (UnindexableTextSearch, bgp_is_unbounded, is_servable,
-                          unbounded_scan_error)
+from .text_needle import (UnindexableTextSearch, bgp_is_unbounded, flags_text,
+                          is_servable, unbounded_scan_error)
 from .space_names import space_prefix
 
 # A text search the trigram index cannot serve is not pushed. `push_filters` is
@@ -352,20 +352,24 @@ def _try_text_filter(
     # rest of the query is — the opposite of what a push-down is for. Declining
     # leaves the same FILTER above the join, over rows the query already
     # produced: identical answers, bounded by the result set. See `text_needle`.
-    if name in _TEXT_SEARCH_OPS and not is_servable(name, literal_value):
+    if name in _TEXT_SEARCH_OPS and not is_servable(
+            name, literal_value, stringified, flags_text(flags_arg)):
         # ...unless nothing else bounds the BGP, in which case "above the join"
         # is the whole graph and declining trades a term scan for something
         # worse. That case is refused rather than silently made slower.
         if bgp_is_unbounded(bgp):
             term_rows = getattr(getattr(ctx, "aliases", None), "term_rows", None)
-            msg = unbounded_scan_error(name, literal_value, var_name, term_rows)
+            msg = unbounded_scan_error(name, literal_value, var_name, term_rows,
+                                       stringified)
             if msg:
                 raise UnindexableTextSearch(msg)
         logger.debug("Text filter NOT pushed (unservable): %s(%s, '%s')",
                      name, var_name, literal_value)
-        return TEXT_PUSH.decline("needle yields no requirable trigram, so a "
-                                 "push-down would scan every term",
-                                 op=name, needle=literal_value, var=var_name)
+        reason = ("STR() searches URI text, which the text index does not cover"
+                  if stringified else
+                  "needle yields no requirable trigram, so a push-down would "
+                  "scan every term")
+        return TEXT_PUSH.decline(reason, op=name, needle=literal_value, var=var_name)
 
     # Build the term table condition
     escaped = _esc(literal_value)
@@ -420,6 +424,17 @@ def _try_text_filter(
         col = (f"(term_text COLLATE {CLASSIFY_COLLATION})" if needs_ctype
                else "term_text")
         term_cond = f"{col} {op} '{pat}'"
+        if needs_ctype:
+            # The collated match cannot use the trigram index (an index on
+            # term_text does not serve `term_text COLLATE ...`), so on its own
+            # this would scan every term. `is_servable` let it through only
+            # because the pattern requires a literal; put that literal in front
+            # as a LIKE the index serves. Same answer: every match contains it.
+            from .text_needle import collated_regex_prefilter
+            pre = collated_regex_prefilter(literal_value, raw_flags)
+            pre_like = "ILIKE" if op == "~*" else "LIKE"
+            term_cond = (f"term_text {pre_like} '%{_esc(_like_escape(pre))}%' "
+                         f"AND {term_cond}")
     elif name == "eq":
         # Defer to `_ne_equality_cond`, the ONE place that knows how to turn a
         # literal into a term-level equality: `num_val` for numerics so
@@ -583,8 +598,8 @@ def _text_search_var(expr) -> Optional[str]:
         return None
     var, name, literal, _ci, _flags, _str = ops
     if name in _TEXT_SEARCH_OPS and literal is not None:
-        from .text_needle import is_servable
-        if not is_servable(name, literal):
+        from .text_needle import flags_text, is_servable
+        if not is_servable(name, literal, _str, flags_text(_flags)):
             return None
     return var
 

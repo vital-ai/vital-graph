@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import uuid
 from collections import Counter
@@ -30,6 +31,16 @@ STATS_MIN_ROW_COUNT = 2
 # reader's whole-table load stays cheap: measured at 38-54 ms against 1.8-2.1 s
 # for an uncapped table on a 50M-quad space.
 STATS_KEEP_DEFAULT = 50_000
+
+# PARALLEL WORKERS FOR THE RECOMPUTE: none by default (write-performance plan
+# P1.5). Its three aggregates stream ordered index scans (`issues/351`), so a
+# parallel plan only adds Gather / merge work, and it ran as three sessions where
+# one does: cold on the scratch stack, 14.4M quads 12.2 -> 10.0 s and 74.5M quads
+# 61.7 -> 50.2 s serial, with the same reads. Empty leaves the planner's setting
+# (or `VG_MAINTENANCE_MAX_PARALLEL_WORKERS`) alone. Only this function: the
+# value-histogram rebuild is 2x SLOWER serial (4.5 -> 9.6 s on 14.4M).
+_RPW = os.environ.get("VG_STATS_RECOMPUTE_MAX_PARALLEL_WORKERS", "0").strip()
+RECOMPUTE_MAX_PARALLEL_WORKERS = int(_RPW) if _RPW else None
 
 
 def pair_stats_select_sql(t_quad: str, n: int) -> str:
@@ -299,6 +310,15 @@ async def recompute_stats_tables(conn, space_id: str,
     # DELETE, at about the same rewrite cost. The cost is 50k dead tuples per
     # recompute, which autovacuum takes.
     async with conn.transaction():
+        # Serial by default (`RECOMPUTE_MAX_PARALLEL_WORKERS`). Set inside this
+        # transaction, so a rollback reverts it; restored below on success, for
+        # the same caller-transaction reason as `enable_hashagg`.
+        _mpw = None
+        if RECOMPUTE_MAX_PARALLEL_WORKERS is not None:
+            _mpw = await conn.fetchval("SHOW max_parallel_workers_per_gather")
+            await conn.execute(
+                f"SET max_parallel_workers_per_gather = {int(RECOMPUTE_MAX_PARALLEL_WORKERS)}")
+
         # STREAM THE PAIR AGGREGATE, do not hash it.
         #
         # Grouping by (predicate, object) makes one group per distinct pair --
@@ -414,6 +434,8 @@ async def recompute_stats_tables(conn, space_id: str,
                 f"SELECT predicate_uuid, row_count FROM _new_pred_stats",
                 timeout=timeout)
         pred_count = int(res.split()[-1]) if res else 0
+        if _mpw is not None:
+            await conn.execute(f"SET max_parallel_workers_per_gather = {int(_mpw)}")
 
         # EVERY SERVING PROCESS DROPS ITS CACHED COPY (`issues/300`). The
         # generator holds these two tables in `_stats_cache` for the life of

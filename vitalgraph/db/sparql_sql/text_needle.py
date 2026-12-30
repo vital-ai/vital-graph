@@ -138,15 +138,131 @@ def longest_required_literal_run(pattern: str) -> int:
     return max(best, run)
 
 
-def is_servable(op: str, needle: str) -> bool:
-    """Can the trigram index require a trigram for this operator and needle?"""
+def flags_text(flags_arg) -> str:
+    """The SPARQL flags string of a REGEX's third argument ('' when absent)."""
+    node = getattr(flags_arg, "node", None)
+    return (getattr(node, "value", None) or "") if node is not None else ""
+
+
+def needs_unicode_ctype(pattern: str) -> bool:
+    """Does this REGEX translate a class escape (`\\p{L}`, `\\i`, ...)?
+
+    Then the operand is compared `COLLATE "und-x-icu"` (`regex_classes`), and an
+    index on `term_text` cannot serve the collated expression: the plan is a
+    sequential scan of the term table even with sequential scans disabled.
+    """
+    from .regex_classes import translate_classes
+    return translate_classes(pattern)[1]
+
+
+def collated_regex_prefilter(pattern: str, flags: str = "") -> Optional[str]:
+    """A literal every match of a collated REGEX must contain, or None.
+
+    The pushed-down condition for a class-translating REGEX ANDs
+    `term_text LIKE '%<this>%'` in front of the collated match, so the trigram
+    index has something to serve and the answer cannot change. Strict where
+    `longest_required_literal_run` is generous, because a wrong literal here
+    DROPS rows (that function only decides whether pg_trgm is worth asking):
+
+      * any alternation (`|`) gives None: in `abc|xyz` neither run is required;
+      * runs inside a group are not used: `(abc)?` makes them optional;
+      * flag `x` gives None: whitespace in the pattern is not literal there;
+      * flag `q` gives None: there is nothing to translate;
+      * case-insensitive, only an ASCII run: `ILIKE` under the database's `C`
+        ctype folds ASCII alone, where the collated `~*` folds all of Unicode.
+
+    At least `MIN_TRIGRAM_NEEDLE` characters, or None.
+    """
+    f = flags or ""
+    if "x" in f or "q" in f:
+        return None
+    best, run, depth, i, n = "", "", 0, 0, len(pattern)
+
+    def close(r):
+        nonlocal best
+        if len(r) > len(best):
+            best = r
+        return ""
+
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            nxt = pattern[i + 1] if i + 1 < n else ""
+            if nxt == "|":
+                return None
+            after = pattern[i + 2] if i + 2 < n else ""
+            if depth == 0 and nxt and nxt in _REGEX_META and after not in ("*", "?", "{"):
+                run += nxt
+                if after == "+":
+                    run = close(run)
+            else:
+                run = close(run)
+            i += 2
+            continue
+        if ch == "|":
+            return None
+        if ch == "(":
+            run = close(run)
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if ch == "[":
+            run = close(run)
+            j = pattern.find("]", i + 1)
+            i = (j + 1) if j > 0 else n
+            continue
+        if ch in _REGEX_META:
+            run = close(run)
+            i += 1
+            continue
+        nxt = pattern[i + 1] if i + 1 < n else ""
+        if depth > 0 or nxt in ("*", "?", "{"):
+            run = close(run)
+        else:
+            run += ch
+            if nxt == "+":
+                run = close(run)
+        i += 1
+    close(run)
+    if len(best) < MIN_TRIGRAM_NEEDLE:
+        return None
+    from .regex_flags import is_case_insensitive
+    if is_case_insensitive(f) and not best.isascii():
+        return None
+    return best
+
+
+def is_servable(op: str, needle: str, stringified: bool = False,
+                flags: str = "") -> bool:
+    """Can the trigram index require a trigram for this operator and needle?
+
+    `stringified`: the operand is `STR(?x)`, so the search covers URI text as
+    well as literals. The trigram index covers LITERAL terms only
+    (`term_type = 'L'`, `issues/383`): about 2% of the term text on a large
+    space, the rest being URIs. So a STR() search is never pushed down. It is
+    evaluated above the join over rows the query already produced, which finds
+    URI matches exactly as before, or refused when nothing else bounds the
+    pattern (`unbounded_scan_error`).
+    """
     op = (op or "").lower()
+    if stringified and op in ("contains", "strstarts", "strends", "regex"):
+        return False
     if op in ("strstarts", "strends", "eq"):
         # Anchored at one end, so the padding holds at any length.
         return True
     if op == "contains":
         return len(needle) >= MIN_TRIGRAM_NEEDLE
     if op == "regex":
+        # A class-translating pattern is matched COLLATE "und-x-icu", which no
+        # index on term_text serves. It is pushed only with a required literal
+        # to put in front of it (`collated_regex_prefilter`); without one,
+        # pushing it would scan every term.
+        if needs_unicode_ctype(needle):
+            return collated_regex_prefilter(needle, flags) is not None
         if regex_is_prefix_anchored(needle):
             return True
         return longest_required_literal_run(needle) >= MIN_TRIGRAM_NEEDLE
@@ -192,7 +308,8 @@ def bgp_is_unbounded(bgp) -> bool:
 
 
 def unbounded_scan_error(op: str, needle: str, var_name: str,
-                         term_rows: Optional[int]) -> Optional[str]:
+                         term_rows: Optional[int],
+                         stringified: bool = False) -> Optional[str]:
     """The refusal message, or None if this search should merely be declined.
 
     `term_rows` is `None` when the size was never measured — no connection, or
@@ -201,6 +318,15 @@ def unbounded_scan_error(op: str, needle: str, var_name: str,
     """
     if term_rows is None or term_rows < UNBOUNDED_SCAN_TERMS:
         return None
+    if stringified:
+        return (
+            f"{op.upper()}(STR(?{var_name.lstrip('?')}), {needle!r}) searches URI "
+            f"text, which the text index does not cover (it holds literal values "
+            f"only), and nothing else in this pattern bounds the scan, so it would "
+            f"read all {term_rows:,} terms in the space. Search a literal property "
+            f"instead (drop STR() to match literal values only), or add a "
+            f"constraint (a bound predicate, a type, a range) that gives the query "
+            f"something to drive from.")
     alt = ("STRSTARTS" if (op or "").lower() == "contains"
            else "an anchored pattern ('^...')")
     return (

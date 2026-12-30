@@ -74,20 +74,20 @@ class TestPatternShape:
 
     def test_contains_is_wrapped_both_sides(self):
         out = needed_texts(_plan(_fn("contains", "x", "CAT")), _Aliases())
-        assert _conds(out) == ["term_text LIKE '%CAT%'"]
+        assert _conds(out) == ["term_type = 'L' AND (term_text LIKE '%CAT%')"]
 
     def test_strstarts_anchors_left(self):
         out = needed_texts(_plan(_fn("strstarts", "x", "CA")), _Aliases())
-        assert _conds(out) == ["term_text LIKE 'CA%'"]
+        assert _conds(out) == ["term_type = 'L' AND (term_text LIKE 'CA%')"]
 
     def test_strends_anchors_right(self):
         out = needed_texts(_plan(_fn("strends", "x", "CA")), _Aliases())
-        assert _conds(out) == ["term_text LIKE '%CA'"]
+        assert _conds(out) == ["term_type = 'L' AND (term_text LIKE '%CA')"]
 
     def test_case_folded_operands_produce_ilike(self):
         """KGQuery emits CONTAINS(LCASE(?v), LCASE("x")) — the common shape."""
         out = needed_texts(_plan(_fn("contains", "x", "cat", ci=True)), _Aliases())
-        assert _conds(out) == ["term_text ILIKE '%cat%'"]
+        assert _conds(out) == ["term_type = 'L' AND (term_text ILIKE '%cat%')"]
 
     @pytest.mark.parametrize("needle", ["X", "XQ"])
     def test_a_short_needle_is_not_measured_at_all(self, needle):
@@ -109,8 +109,8 @@ class TestPatternShape:
         assert needed_texts(_plan(_fn("contains", "x", needle)), _Aliases()) == set()
 
     @pytest.mark.parametrize("op,expected", [
-        ("strstarts", "term_text LIKE 'XQ%'"),
-        ("strends",   "term_text LIKE '%XQ'"),
+        ("strstarts", "term_type = 'L' AND (term_text LIKE 'XQ%')"),
+        ("strends",   "term_type = 'L' AND (term_text LIKE '%XQ')"),
     ])
     def test_anchored_patterns_keep_the_index_at_any_length(self, op, expected):
         """Anchored matches keep the padding, so the trigram stays usable.
@@ -156,3 +156,22 @@ class TestWhatIsDeliberatelyExcluded:
         expr = ExprFunction(name="eq", args=[
             ExprVar(var="x"), ExprValue(node=LiteralNode(value="CA"))])
         assert needed_texts(_plan(expr), _Aliases()) == set()
+
+
+class TestStrIsNotMeasured:
+    """issues/383: the trigram index covers literal terms only, so a STR() search
+    (which also covers URI text) is never pushed down, and so never counted."""
+
+    def test_a_str_wrapped_contains_is_not_measured(self):
+        # The same filter unwrapped IS measured, so the empty set below is the
+        # STR() rule and not a fixture that matches nothing.
+        assert needed_texts(_plan(_fn("contains", "x", "CAT")), _Aliases())
+        v = ExprFunction(name="str", args=[ExprVar(var="x")])
+        lit = ExprValue(node=LiteralNode(value="CAT"))
+        out = needed_texts(_plan(ExprFunction(name="contains", args=[v, lit])), _Aliases())
+        assert out == set()
+
+    def test_every_measured_condition_is_literal_only(self):
+        out = needed_texts(_plan(_fn("contains", "x", "CAT"), _fn("strstarts", "x", "AB")),
+                           _Aliases())
+        assert out and all(c.startswith("term_type = 'L' AND (") for c in _conds(out))

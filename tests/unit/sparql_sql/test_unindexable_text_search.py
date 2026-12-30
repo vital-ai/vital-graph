@@ -331,3 +331,60 @@ class TestBothEndsAgreeOnServability:
         for needle in ("a", "CA", "CAL", "hello", "50%_", ""):
             pushable = _text_search_var(self._contains(needle)) is not None
             assert pushable == is_servable("contains", needle), needle
+
+
+class TestStrSearchesUriText:
+    """issues/383: STR() widens a text search to URI text, which the literal-only
+    trigram index does not cover, so it is never servable."""
+
+    @pytest.mark.parametrize("op,needle", [
+        ("contains", "example"), ("strstarts", "http://"), ("strends", ".org"),
+        ("regex", "^http://example"), ("regex", "example\\.org"),
+    ])
+    def test_a_str_search_is_not_servable(self, op, needle):
+        assert is_servable(op, needle)                      # the same needle, plain
+        assert not is_servable(op, needle, stringified=True)
+
+    def test_equality_is_unaffected(self):
+        assert is_servable("eq", "x", stringified=True)
+
+    def test_the_refusal_names_str_and_uri_text(self):
+        from vitalgraph.db.sparql_sql.text_needle import unbounded_scan_error
+        msg = unbounded_scan_error("contains", "example", "s", 5_000_000, stringified=True)
+        assert msg and "STR(?s)" in msg and "URI text" in msg
+
+    def test_a_small_term_table_is_declined_not_refused(self):
+        from vitalgraph.db.sparql_sql.text_needle import unbounded_scan_error
+        assert unbounded_scan_error("contains", "example", "s", 50_000, stringified=True) is None
+
+
+class TestCollatedRegexPrefilter:
+    """A class-translating REGEX is matched COLLATE "und-x-icu", which the trigram
+    index cannot serve; it is pushed only with a required literal in front."""
+
+    @pytest.mark.parametrize("pattern,flags,expected", [
+        (r"thing/\p{Nd}{3}", "", "thing/"),
+        (r"\p{L}+example\.org", "", "example.org"),
+        (r"(abc)?\p{L}def", "", "def"),          # the optional group's run is not used
+        (r"cafe\p{L}", "i", "cafe"),
+    ])
+    def test_a_required_literal_is_found(self, pattern, flags, expected):
+        from vitalgraph.db.sparql_sql.text_needle import collated_regex_prefilter
+        assert collated_regex_prefilter(pattern, flags) == expected
+        assert is_servable("regex", pattern, flags=flags)
+
+    @pytest.mark.parametrize("pattern,flags", [
+        (r"abc|xyz\p{L}", ""),    # alternation: neither run is required
+        (r"ab+c\p{L}", ""),       # 'abc' is not a substring of 'abbc'
+        (r"ab\p{L}", ""),         # too short for a trigram
+        (r"abc d\p{L}", "x"),     # extended: whitespace is not literal
+        (r"café\p{L}", "i"),      # ILIKE under the C ctype folds ASCII only
+    ])
+    def test_without_one_it_is_not_pushed(self, pattern, flags):
+        from vitalgraph.db.sparql_sql.text_needle import collated_regex_prefilter
+        assert collated_regex_prefilter(pattern, flags) is None
+        assert not is_servable("regex", pattern, flags=flags)
+
+    def test_a_pattern_without_classes_is_unchanged(self):
+        assert is_servable("regex", "example\\.org")
+        assert is_servable("regex", "abc|xyz")          # pg_trgm handles alternation itself

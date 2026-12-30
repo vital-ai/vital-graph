@@ -50,6 +50,45 @@ def _short_name(uri: str) -> str:
     return uri
 
 
+
+def _type_counts_sql(t_quad: str, t_term: str, type_filter: str, gf: str) -> str:
+    """Subjects per vitaltype, for the types whose URI passes `type_filter`.
+
+    `type_filter` is a condition on `o_term.term_text`; `$1` is the vitaltype
+    predicate URI; `gf` restricts `q` to one graph (or is empty).
+
+    WALKS THE TYPES, then filters their URIs (`issues/383`). The old form joined
+    the quads to every term whose text matched (`LIKE '%Slot%'`), which the
+    planner served from the trigram index over every term, instance URIs
+    included. That index now covers literals only, and a type is a URI. A
+    space has a few dozen distinct types, so they are listed with one
+    `quad_po` descent each (a loose index scan on (predicate, object)), the
+    pattern is applied to that short list, and only the matching types are
+    counted. Same rows: a type used only outside the graph joins no quads and
+    drops out of the GROUP BY, as before.
+    """
+    return f"""
+        WITH RECURSIVE vt AS (SELECT term_uuid FROM {t_term} WHERE term_text = $1),
+        types(o) AS (
+            (SELECT q.object_uuid FROM {t_quad} q
+              WHERE q.predicate_uuid = (SELECT term_uuid FROM vt)
+              ORDER BY q.object_uuid LIMIT 1)
+            UNION ALL
+            SELECT (SELECT q.object_uuid FROM {t_quad} q
+                     WHERE q.predicate_uuid = (SELECT term_uuid FROM vt)
+                       AND q.object_uuid > types.o
+                     ORDER BY q.object_uuid LIMIT 1)
+            FROM types WHERE types.o IS NOT NULL)
+        SELECT o_term.term_text AS type_uri, COUNT(DISTINCT q.subject_uuid) AS cnt
+        FROM types
+        JOIN {t_term} o_term ON o_term.term_uuid = types.o
+        JOIN {t_quad} q ON q.predicate_uuid = (SELECT term_uuid FROM vt)
+                       AND q.object_uuid = types.o
+        WHERE {type_filter}{gf}
+        GROUP BY o_term.term_text
+        ORDER BY cnt DESC
+        LIMIT 50"""
+
 class AnalyticsJob:
     """Computes KG analytics for all spaces periodically.
 
@@ -305,17 +344,8 @@ class AnalyticsJob:
             type_rows = []
 
         if not type_rows:
-            type_rows = await conn.fetch(f"""
-                SELECT o_term.term_text AS type_uri, COUNT(DISTINCT q.subject_uuid) AS cnt
-                FROM {t_quad} q
-                JOIN {t_term} p_term ON q.predicate_uuid = p_term.term_uuid
-                JOIN {t_term} o_term ON q.object_uuid = o_term.term_uuid
-                WHERE p_term.term_text = $1
-                  AND o_term.term_text LIKE '%Entity%'{gf}
-                GROUP BY o_term.term_text
-                ORDER BY cnt DESC
-                LIMIT 50
-            """, _VITALTYPE)
+            type_rows = await conn.fetch(_type_counts_sql(
+                t_quad, t_term, "o_term.term_text LIKE '%Entity%'", gf), _VITALTYPE)
 
         type_distribution = [
             {"type_uri": row["type_uri"], "type_name": _short_name(row["type_uri"]), "count": row["cnt"]}
@@ -460,18 +490,10 @@ class AnalyticsJob:
             }
 
         # Frame type distribution
-        frame_rows = await conn.fetch(f"""
-            SELECT o_term.term_text AS type_uri, COUNT(DISTINCT q.subject_uuid) AS cnt
-            FROM {t_quad} q
-            JOIN {t_term} p_term ON q.predicate_uuid = p_term.term_uuid
-            JOIN {t_term} o_term ON q.object_uuid = o_term.term_uuid
-            WHERE p_term.term_text = $1
-              AND o_term.term_text LIKE '%Frame%'
-              AND o_term.term_text NOT LIKE '%Edge%'{gf}
-            GROUP BY o_term.term_text
-            ORDER BY cnt DESC
-            LIMIT 50
-        """, _VITALTYPE)
+        frame_rows = await conn.fetch(_type_counts_sql(
+            t_quad, t_term,
+            "o_term.term_text LIKE '%Frame%' AND o_term.term_text NOT LIKE '%Edge%'", gf),
+            _VITALTYPE)
 
         frame_type_distribution = [
             {"type_uri": row["type_uri"], "type_name": _short_name(row["type_uri"]), "count": row["cnt"]}
@@ -480,17 +502,8 @@ class AnalyticsJob:
         total_frame_count = sum(row["cnt"] for row in frame_rows)
 
         # Slot type distribution
-        slot_rows = await conn.fetch(f"""
-            SELECT o_term.term_text AS type_uri, COUNT(DISTINCT q.subject_uuid) AS cnt
-            FROM {t_quad} q
-            JOIN {t_term} p_term ON q.predicate_uuid = p_term.term_uuid
-            JOIN {t_term} o_term ON q.object_uuid = o_term.term_uuid
-            WHERE p_term.term_text = $1
-              AND o_term.term_text LIKE '%Slot%'{gf}
-            GROUP BY o_term.term_text
-            ORDER BY cnt DESC
-            LIMIT 50
-        """, _VITALTYPE)
+        slot_rows = await conn.fetch(_type_counts_sql(
+            t_quad, t_term, "o_term.term_text LIKE '%Slot%'", gf), _VITALTYPE)
 
         slot_type_distribution = [
             {"type_uri": row["type_uri"], "type_name": _short_name(row["type_uri"]), "count": row["cnt"]}
@@ -573,17 +586,8 @@ class AnalyticsJob:
             edge_rows = []
 
         if not edge_rows:
-            edge_rows = await conn.fetch(f"""
-            SELECT o_term.term_text AS type_uri, COUNT(DISTINCT q.subject_uuid) AS cnt
-            FROM {t_quad} q
-            JOIN {t_term} p_term ON q.predicate_uuid = p_term.term_uuid
-            JOIN {t_term} o_term ON q.object_uuid = o_term.term_uuid
-            WHERE p_term.term_text = $1
-              AND o_term.term_text LIKE '%Edge_%'{gf}
-            GROUP BY o_term.term_text
-            ORDER BY cnt DESC
-            LIMIT 50
-        """, _VITALTYPE)
+            edge_rows = await conn.fetch(_type_counts_sql(
+                t_quad, t_term, "o_term.term_text LIKE '%Edge_%'", gf), _VITALTYPE)
 
         edge_type_distribution = [
             {"type_uri": row["type_uri"], "type_name": _short_name(row["type_uri"]), "count": row["cnt"]}

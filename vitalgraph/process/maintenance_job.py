@@ -1852,17 +1852,22 @@ class MaintenanceJob:
         `register_graphs_from_data` is the repair, callable where it can be
         reviewed before it runs.
         """
+        from ..db.sparql_sql.graph_registry import distinct_contexts_from
         for space_id in space_ids:
             if not should_run_watch("graph_registration", space_id):
                 continue
             await self._yield_to_writes(f"graph_registration_check({space_id})")
             try:
                 async with self._pool.acquire() as conn:
+                    # One index descent per graph, not a read of every quad:
+                    # the full DISTINCT was one of the three scans running
+                    # during the slow large writes (write plan P1.5).
+                    contexts = await distinct_contexts_from(
+                        conn, space_id, f"{space_prefix(space_id)}_rdf_quad")
                     rows = await conn.fetch(
                         f"""
                         SELECT t.term_text
-                        FROM (SELECT DISTINCT context_uuid
-                              FROM {space_prefix(space_id)}_rdf_quad) c
+                        FROM ({contexts}) c
                         JOIN {space_prefix(space_id)}_term t ON t.term_uuid = c.context_uuid
                         WHERE t.term_text <> $2
                           AND NOT EXISTS (
@@ -1904,9 +1909,10 @@ class MaintenanceJob:
         default is reported once per process; the merge still runs there.
         """
         from ..db.sparql_sql.trgm_pending import (
-            LIMIT_KB, clean_pending_list, pending_limit_kb)
+            LIMIT_KB, clean_pending_list, index_is_literal_only, pending_limit_kb)
         cleaned: Dict[str, int] = {}
         reported = self.__dict__.setdefault("_trgm_limit_reported", set())
+        scope_reported = self.__dict__.setdefault("_trgm_scope_reported", set())
         for space_id in space_ids:
             try:
                 async with self._pool.acquire() as conn:
@@ -1925,6 +1931,16 @@ class MaintenanceJob:
                                 "Set it with `python scripts/"
                                 "migrate_trgm_pending_list_limit.py --space %s "
                                 "--apply`.", space_id, space_id)
+                        if (pages is not None and space_id not in scope_reported
+                                and await index_is_literal_only(conn, space_id) is False):
+                            scope_reported.add(space_id)
+                            logger.warning(
+                                "Space %s: its trigram index still covers every "
+                                "term, URIs included (~50x the literal text it "
+                                "serves, and a trigram write for every new URI). "
+                                "Rebuild it literal-only with `python scripts/"
+                                "migrate_trgm_literal_only.py --apply` "
+                                "(issues/383).", space_id)
             except Exception as exc:
                 log_probe_failure("trgm_pending_clean", space_id, exc)
                 continue

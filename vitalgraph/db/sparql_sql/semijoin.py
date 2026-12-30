@@ -424,8 +424,9 @@ def text_specs_of_filter(node):
         var, _, literal, ci, _flags, _str = ops
         if var is None or literal is None:
             continue
-        # An unservable needle is never pushed, so it was never measured.
-        if not is_servable(name, literal):
+        # An unservable needle (or a STR() search) is never pushed, so it was
+        # never measured.
+        if not is_servable(name, literal, _str):
             continue
         esc = _esc(_like_escape(literal))
         like = "ILIKE" if ci else "LIKE"
@@ -435,7 +436,10 @@ def text_specs_of_filter(node):
             cond = f"term_text {like} '{esc}%'"
         else:
             cond = f"term_text {like} '%{esc}'"
-        yield var, cond
+        # As `filter_pushdown` emits it: a non-STR text search matches literals
+        # only, and that predicate is what lets the planner use the literal-only
+        # trigram index (`issues/383`). Without it this count reads every term.
+        yield var, f"term_type = 'L' AND ({cond})"
 
 
 def object_leaf(bgp, var, aliases):
@@ -513,7 +517,7 @@ def needed_texts(plan, aliases) -> set:
             # must accept EXACTLY the same expressions; this is that agreement,
             # in the direction issues/054 and issues/058 got wrong.
             from .text_needle import is_servable
-            if not is_servable(name, literal):
+            if not is_servable(name, literal, _str):
                 continue
             esc = _esc(_like_escape(literal))
             like = "ILIKE" if ci else "LIKE"
@@ -523,6 +527,8 @@ def needed_texts(plan, aliases) -> set:
                 cond = f"term_text {like} '{esc}%'"
             else:
                 cond = f"term_text {like} '%{esc}'"
+            # Literal-only, as the push-down emits it (`issues/383`).
+            cond = f"term_type = 'L' AND ({cond})"
 
             for bgp in _bgps(plan):
                 hit = object_leaf(bgp, var, aliases)
@@ -553,7 +559,7 @@ def has_unservable_text(plan) -> bool:
     lookup.
     """
     from .filter_pushdown import _text_search_operands
-    from .text_needle import is_servable
+    from .text_needle import flags_text, is_servable
     from ..jena_sparql.jena_types import ExprFunction
 
     for filt in _filters(plan):
@@ -564,7 +570,8 @@ def has_unservable_text(plan) -> bool:
             if ops is None:
                 continue
             _var, name, literal, _ci, _flags, _str = ops
-            if literal is not None and not is_servable(name, literal):
+            if literal is not None and not is_servable(name, literal, _str,
+                                                       flags_text(_flags)):
                 return True
     return False
 

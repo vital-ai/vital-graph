@@ -30,7 +30,9 @@ def test_a_new_space_creates_the_index_with_the_limit(monkeypatch):
     monkeypatch.setattr(tp, "LIMIT_KB", 32768)
     stmt = _trgm_statement()
     assert "USING gin (term_text gin_trgm_ops)" in stmt
-    assert stmt.endswith("WITH (gin_pending_list_limit = 32768)")
+    assert "WITH (gin_pending_list_limit = 32768)" in stmt
+    # issues/383: literal terms only, and the WHERE follows the WITH.
+    assert stmt.endswith("WITH (gin_pending_list_limit = 32768) WHERE term_type = 'L'")
 
 
 def test_a_zero_limit_leaves_the_server_default(monkeypatch):
@@ -39,10 +41,11 @@ def test_a_zero_limit_leaves_the_server_default(monkeypatch):
 
 
 class _Conn:
-    """One space's catalog: whether the index exists, its limit, its pending pages."""
+    """One space's catalog: whether the index exists, its limit, its pending pages,
+    and (optionally, 4th item) whether it is the literal-only index (default yes)."""
 
     def __init__(self, spaces):
-        self.spaces = spaces            # space -> (exists, limit_kb | None, pages)
+        self.spaces = spaces            # space -> (exists, limit_kb | None, pages[, literal_only])
         self.cleaned = []
 
     def _space(self, args):
@@ -51,7 +54,13 @@ class _Conn:
 
     async def fetchval(self, sql, *args):
         space = self._space(args)
-        exists, limit, pages = self.spaces[space]
+        exists, limit, pages, *rest = self.spaces[space]
+        literal_only = rest[0] if rest else True
+        if "pg_get_indexdef" in sql:
+            if not exists:
+                return None
+            return ("CREATE INDEX x ON public.t USING gin (term_text gin_trgm_ops)"
+                    + (" WHERE (term_type = 'L'::bpchar)" if literal_only else ""))
         if "to_regclass" in sql:
             return exists
         if "gin_clean_pending_list" in sql:
@@ -126,3 +135,33 @@ def test_a_failing_space_does_not_stop_the_others(job, monkeypatch):
         return await orig(sql, *args)
     j._pool.conn.fetchval = failing
     assert asyncio.run(j._run_trgm_pending_clean(["a", "b"])) == {"b": 9}
+
+
+def test_an_index_still_covering_uris_is_reported_once_and_still_merged(job, caplog):
+    """issues/383: a space whose index predates the literal-only rebuild."""
+    j = job({"old": (True, 32768, 50, False)})
+    with caplog.at_level(logging.WARNING, logger=M.logger.name):
+        for _ in range(3):
+            assert asyncio.run(j._run_trgm_pending_clean(["old"])) == {"old": 50}
+    warned = [r for r in caplog.records if "migrate_trgm_literal_only" in r.getMessage()]
+    assert len(warned) == 1 and "issues/383" in warned[0].getMessage()
+
+
+def test_a_literal_only_index_is_not_reported(job, caplog):
+    j = job({"new": (True, 32768, 5, True)})
+    with caplog.at_level(logging.WARNING, logger=M.logger.name):
+        asyncio.run(j._run_trgm_pending_clean(["new"]))
+    assert not [r for r in caplog.records if "migrate_trgm_literal_only" in r.getMessage()]
+
+
+@pytest.mark.parametrize("indexdef,expected", [
+    ("CREATE INDEX i ON public.t USING gin (term_text gin_trgm_ops) "
+     "WITH (gin_pending_list_limit='32768') WHERE (term_type = 'L'::bpchar)", True),
+    ("CREATE INDEX i ON public.t USING gin (term_text gin_trgm_ops)", False),
+    ("CREATE INDEX i ON public.t USING gin (term_text gin_trgm_ops) "
+     "WHERE (term_type = 'U'::bpchar)", False),
+    ("CREATE INDEX i ON public.t USING gin (term_text gin_trgm_ops) "
+     "WHERE ((term_type = 'L'::bpchar) AND (datatype_id IS NULL))", False),
+])
+def test_is_literal_only_reads_the_predicate_back(indexdef, expected):
+    assert tp.is_literal_only(indexdef) is expected

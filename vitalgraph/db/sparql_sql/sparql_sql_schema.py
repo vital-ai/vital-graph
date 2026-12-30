@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from .sort_value_key import VALUE_KEY_COLUMN, value_key_column_sql
 from .uri_limit import uri_limit_constraint_sql
 from .space_names import space_prefix
-from .trgm_pending import index_options_sql as trgm_index_options_sql
+from .trgm_pending import index_definition_sql as trgm_index_definition_sql
 
 logger = logging.getLogger(__name__)
 
@@ -1819,10 +1819,11 @@ class SparqlSQLSchema:
             f"CREATE INDEX IF NOT EXISTS idx_{space_prefix(space_id)}_term_tt ON {t['term']} USING hash (term_text)",
             f"CREATE INDEX IF NOT EXISTS idx_{space_prefix(space_id)}_term_type ON {t['term']} (term_type)",
             # GIN trigram index for REGEX/CONTAINS/LIKE text filters (requires pg_trgm).
+            # LITERAL TERMS ONLY (`issues/383`): URIs are ~98% of the term
+            # text on a large space, and text search targets literal values.
             # Its pending-list limit keeps the GIN merge off the write path;
             # maintenance cleans the list (`trgm_pending`, plan P1.2 T1).
-            f"CREATE INDEX IF NOT EXISTS idx_{space_prefix(space_id)}_term_trgm ON {t['term']} "
-            f"USING gin (term_text gin_trgm_ops){trgm_index_options_sql()}",
+            trgm_index_definition_sql(space_id, t['term']),
             # Numeric range push-down support (issues/040 W2/W4). A plain
             # index on the generated column, NOT an expression index — see
             # numeric_term_column for why that distinction decides everything.

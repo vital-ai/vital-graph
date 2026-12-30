@@ -412,7 +412,10 @@ def test_long_running_sync_helpers_accept_and_use_a_client_timeout():
     # timeout; a planner GUC assignment returns immediately and would never hit
     # `command_timeout` no matter what it was set to. Naming it keeps the check
     # exact — a new unbounded AGGREGATE still fails here.
-    calls = body.count("await conn.execute(") - body.count("SET enable_hashagg")
+    # `SET max_parallel_workers_per_gather` (the recompute runs serial, plan
+    # P1.5) is the same kind of statement and is excluded the same way.
+    calls = (body.count("await conn.execute(") - body.count("SET enable_hashagg")
+             - body.count('f"SET max_parallel_workers_per_gather'))
     used = body.count("timeout=timeout")
     assert used >= calls, (
         f"{calls} long-running queries in the stats rebuild, only {used} pass "
