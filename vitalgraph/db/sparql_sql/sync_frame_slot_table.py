@@ -375,7 +375,7 @@ async def _edge_source_nodes(conn, space_id: str,
     subquery form would have read.
 
     Both arms are indexable — `dest_node_uuid` by `idx_{space}_edge_dst_src` and
-    `edge_uuid` by `idx_{space}_edge_edge` — so this is the cheap half of the
+    `edge_uuid` by the edge pkey — so this is the cheap half of the
     trade: one bitmap lookup instead of a table scan downstream.
     """
     if not touched_uuids:

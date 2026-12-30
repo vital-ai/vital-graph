@@ -326,7 +326,7 @@ async def _type_args(space_id: str):
 # planner estimated 718,210 rows — 75% of the table — for a filter matching ~11.
 #
 # Resolving the edge destinations into `$2` first costs one index scan on
-# `idx_{space}_edge_edge` and makes the cost proportional to the uuids passed in
+# the edge pkey (edge_uuid, context_uuid) and makes the cost proportional to the uuids passed in
 # rather than to the table. All five reachability arms survive; see above for
 # why each is load-bearing.
 _TOUCHED_FILTER = """

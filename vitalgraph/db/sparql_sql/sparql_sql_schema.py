@@ -1948,7 +1948,12 @@ class SparqlSQLSchema:
             f"(source_node_uuid, dest_node_uuid) INCLUDE {EDGE_ENDPOINT_INCLUDE}",
             f"CREATE INDEX IF NOT EXISTS idx_{space_prefix(space_id)}_edge_dst_src ON {t['edge']} "
             f"(dest_node_uuid, source_node_uuid) INCLUDE {EDGE_ENDPOINT_INCLUDE}",
-            f"CREATE INDEX IF NOT EXISTS idx_{space_prefix(space_id)}_edge_edge ON {t['edge']} (edge_uuid)",
+            # NO single-column (edge_uuid) index (`issues/381`). The primary key
+            # (edge_uuid, context_uuid) leads with it and serves every edge_uuid
+            # lookup, join and ordered scan. It was copied from the edge
+            # materialized view, which could not have a primary key, and cost one
+            # more random index write per edge. Existing spaces drop it with
+            # `scripts/migrate_drop_redundant_quad_indexes.py`.
             # Typed traversal in each direction. A hop is normally "these
             # destinations, of this edge type", so the type leads and the
             # endpoint follows; without these the type predicate is a filter

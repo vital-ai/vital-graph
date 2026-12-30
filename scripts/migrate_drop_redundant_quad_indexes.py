@@ -1,9 +1,14 @@
 #!/usr/bin/env python
-"""Drop the quad indexes another index already covers — issues/270, 271.
+"""Drop the indexes another index already covers — issues/270, 271, 381.
 
     idx_{space}_quad_pred  (predicate_uuid)                 covered by quad_po / quad_ps
     idx_{space}_quad_ctx   (context_uuid)                   covered by quad_ctx_pred
     idx_{space}_quad_sp    (subject_uuid, predicate_uuid)   covered by the pkey (s, p, o, c)
+    idx_{space}_edge_edge  (edge_uuid)                      covered by the edge pkey (edge_uuid, context_uuid)
+
+(The name says "quad" for history: the edge index joined the list later, issues/381.
+`edge_edge` was copied from the edge materialized view, which could not have a
+primary key, onto the maintained table that has one leading with the same column.)
 
 Why: every quad insert maintains every index on the table, at a random page
 each (the keys are UUIDs). Production's main KG space carried 9 indexes, ~32 GB,
@@ -63,12 +68,13 @@ import asyncpg  # noqa: E402
 from devtools.target import dsn  # noqa: E402
 
 #: index suffix -> the covering indexes, any ONE of which makes it redundant.
-#: `{s}` is the space id. quad_sp's cover is the primary key, whose name has no
-#: `idx_` prefix.
+#: `{s}` is the space id. quad_sp's and edge_edge's covers are primary keys,
+#: whose names have no `idx_` prefix.
 REDUNDANT = {
     "quad_pred": ("idx_{s}_quad_po", "idx_{s}_quad_ps"),
     "quad_ctx": ("idx_{s}_quad_ctx_pred",),
     "quad_sp": ("{s}_rdf_quad_pkey",),
+    "edge_edge": ("{s}_edge_pkey",),
 }
 
 
@@ -87,7 +93,7 @@ async def plan(conn, only_space: str | None):
         "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
         "LEFT JOIN pg_stat_all_indexes s ON s.indexrelid = c.oid "
         "WHERE n.nspname = 'public' AND c.relkind IN ('i', 'I') "
-        "  AND c.relname ~ '^idx_.+_quad_(pred|ctx|sp)$' ORDER BY c.relname")
+        "  AND c.relname ~ '^idx_.+_(quad_(pred|ctx|sp)|edge_edge)$' ORDER BY c.relname")
     out = []
     for r in rows:
         idx = r["idx"]
@@ -133,7 +139,7 @@ async def run(target: str, only_space: str | None, apply: bool) -> int:
               + ", ".join(f"{k}={v}" for k, v in settings.items()))
         items = await plan(conn, only_space)
         if not items:
-            print("nothing to do: no quad_pred / quad_ctx / quad_sp indexes")
+            print("nothing to do: no quad_pred / quad_ctx / quad_sp / edge_edge indexes")
             return 0
         kept = 0
         for space, idx, size, scans, covered_by, partitioned in items:

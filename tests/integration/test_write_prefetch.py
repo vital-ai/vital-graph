@@ -95,7 +95,10 @@ async def test_the_probes_cover_the_edge_tables_key_indexes(test_space, pg_pool)
         key = tuple(k.strip() for k in d.split("(", 1)[1].split(")", 1)[0].split(","))
         if all(k in wp.EDGE_KEY_COLS for k in key) and " WHERE " not in d:
             assert key in e_idx, f"{d} is not probed"
-    assert ("source_node_uuid", "dest_node_uuid") in e_idx and ("edge_uuid",) in e_idx, e_idx
+    # The edge_uuid probe goes through the pkey: there is no (edge_uuid)-only
+    # index (issues/381).
+    assert ("source_node_uuid", "dest_node_uuid") in e_idx, e_idx
+    assert ("edge_uuid", "context_uuid") in e_idx and ("edge_uuid",) not in e_idx, e_idx
 
 
 async def test_a_write_prefetches_once(runs, space_impl, test_space, pg_pool):

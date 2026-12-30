@@ -142,7 +142,7 @@ class TestTheEagerResolve:
     @pytest.mark.asyncio
     async def test_it_looks_up_both_indirections_indexably(self, space):
         # dest_node_uuid via idx_{space}_edge_dst_src, edge_uuid via
-        # idx_{space}_edge_edge — the two the schema provides.
+        # the edge pkey (edge_uuid, context_uuid) — the two the schema provides.
         conn = FakeConn(roots=[ROOT])
         await _edge_source_nodes(conn, space, SUBJECTS)
         sql, args = conn.fetches[0]
