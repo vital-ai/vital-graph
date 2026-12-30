@@ -940,21 +940,33 @@ async def entity_slot_sort_gap(conn, space_id: str,
     an entity slot's target exists in this space or graph: it may name an entity
     in another, and that is a value all the same.
 
-    The expensive form (one probe per slot-type quad); run it only when the
-    cheap `entity_slot_sort_row_shortfall` reports something to explain.
+    The expensive count; run it only when the cheap
+    `entity_slot_sort_row_shortfall` reports something to explain.
+
+    Set-based, not one probe per slot (`issues/380`). The correlated form, two
+    `EXISTS (... v.subject_uuid = q.subject_uuid ...)` per slot-type quad, is
+    about 1.7M random index probes on a 14.4M-quad space (858k slots). From a
+    cold cache that took 83 s through `quad_subj`, and 85 s when it was
+    index-only through the pkey: the probing is the cost, whatever it probes.
+    Here each side is one index-only range read of `quad_ps` (predicate,
+    subject), and the three are joined: 1.7 s cold, 1.1 s warm, same counts.
+    `hv` and `he` are DISTINCT so a subject with several value quads still joins
+    once; `s` is not, because the count is per slot-type QUAD, as before.
     """
+    t = f"{space_prefix(space_id)}_rdf_quad"
     row = await conn.fetchrow(
         f"""
-        WITH slots AS (
-            SELECT q.subject_uuid,
-                   EXISTS (SELECT 1 FROM {space_prefix(space_id)}_rdf_quad v
-                            WHERE v.subject_uuid = q.subject_uuid
-                              AND v.predicate_uuid = ANY($2::uuid[])) AS has_value,
-                   EXISTS (SELECT 1 FROM {space_prefix(space_id)}_rdf_quad v
-                            WHERE v.subject_uuid = q.subject_uuid
-                              AND v.predicate_uuid = $3) AS has_entity
-              FROM {space_prefix(space_id)}_rdf_quad q
-             WHERE q.predicate_uuid = $1)
+        WITH s  AS (SELECT subject_uuid FROM {t} WHERE predicate_uuid = $1),
+             hv AS (SELECT DISTINCT subject_uuid FROM {t}
+                     WHERE predicate_uuid = ANY($2::uuid[])),
+             he AS (SELECT DISTINCT subject_uuid FROM {t} WHERE predicate_uuid = $3),
+             slots AS (
+            SELECT s.subject_uuid,
+                   hv.subject_uuid IS NOT NULL AS has_value,
+                   he.subject_uuid IS NOT NULL AS has_entity
+              FROM s
+              LEFT JOIN hv ON hv.subject_uuid = s.subject_uuid
+              LEFT JOIN he ON he.subject_uuid = s.subject_uuid)
         SELECT count(*) AS quad_slots,
                count(*) FILTER (WHERE NOT has_value AND NOT has_entity) AS no_value,
                count(*) FILTER (WHERE NOT has_value AND has_entity) AS entity_slots,
